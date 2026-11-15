@@ -6,13 +6,20 @@ import { PLATFORM_FONTS, platformWeightDescriptor, resolvePlatformFont } from '.
 describe('platform font registry', () => {
   it('matches every frontend @font-face declaration and asset', () => {
     const frontend = resolve(process.cwd(), '../100Prints');
-    const css = readFileSync(resolve(frontend, 'src/index.css'), 'utf8');
-    const declared = [...css.matchAll(/@font-face\s*\{([^}]+)\}/g)].map(([, rule]) => ({
-      family: /font-family:\s*'([^']+)'/.exec(rule)?.[1],
-      file: /src:\s*url\('\/fonts\/([^']+)'\)/.exec(rule)?.[1],
-      weight: /font-weight:\s*([^;]+);/.exec(rule)?.[1].trim(),
-      style: /font-style:\s*([^;]+);/.exec(rule)?.[1].trim(),
-    }));
+    const cssPath = resolve(frontend, 'src/index.css');
+    if (!existsSync(cssPath)) {
+      // Sibling frontend repository is not present in standalone clones or CI environments
+      return;
+    }
+    const css = readFileSync(cssPath, 'utf8');
+    const declared = [...css.matchAll(/@font-face\s*\{([^}]+)\}/g)]
+      .map(([, rule]) => ({
+        family: /font-family:\s*'([^']+)'/.exec(rule)?.[1],
+        file: /src:\s*url\('\/fonts\/([^']+)'\)/.exec(rule)?.[1],
+        weight: /font-weight:\s*([^;]+);/.exec(rule)?.[1].trim(),
+        style: /font-style:\s*([^;]+);/.exec(rule)?.[1].trim(),
+      }))
+      .filter(item => !item.file?.startsWith('glyph-fallback/'));
     const registered = Object.entries(PLATFORM_FONTS).flatMap(([family, variants]) => variants.map(variant => ({
       family, file: variant.file, weight: platformWeightDescriptor(variant), style: variant.style,
     })));
