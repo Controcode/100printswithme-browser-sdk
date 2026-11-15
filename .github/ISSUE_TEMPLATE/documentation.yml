@@ -1,0 +1,19 @@
+name: Documentation Request
+description: Propose an addition, fix, or clarification to documentation or examples
+title: "[Docs]: "
+labels: ["documentation", "good first issue"]
+body:
+  - type: textarea
+    id: docs-location
+    attributes:
+      label: Documentation Page / Example
+      description: Where is the documentation improvement needed? (e.g. README.md, AI_INTEGRATION.md, examples/)
+    validations:
+      required: true
+  - type: textarea
+    id: suggested-change
+    attributes:
+      label: Suggested Improvement
+      description: What should be updated, clarified, or added?
+    validations:
+      required: true

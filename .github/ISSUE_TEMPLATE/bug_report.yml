@@ -1,0 +1,55 @@
+name: Bug Report
+description: File a bug report to help improve 100PrintsWithMe Browser SDK
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! Please check existing issues before submitting.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: Current Behavior
+      description: What happened? Describe what is broken or unexpected.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected Behavior
+      description: What did you expect to happen instead?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to Reproduce
+      description: Please share minimal code snippet or steps to reproduce the issue.
+      placeholder: |
+        1. Initialize HundredPrints with ...
+        2. Call sdk.pdf() ...
+        3. See error ...
+    validations:
+      required: true
+  - type: dropdown
+    id: environment
+    attributes:
+      label: Browser / Runtime
+      options:
+        - Chrome / Chromium
+        - Firefox
+        - Safari / WebKit
+        - Edge
+        - Node.js (SSR / Next.js)
+        - Other (describe below)
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: SDK Version
+      description: e.g. 2.0.3
+      placeholder: "2.0.3"
+    validations:
+      required: false
