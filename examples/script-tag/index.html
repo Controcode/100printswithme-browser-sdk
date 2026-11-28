@@ -76,6 +76,26 @@
       background: #f8f8f8;
     }
 
+    .config-form {
+      display: grid;
+      gap: 16px;
+      margin-bottom: 22px;
+    }
+
+    .field {
+      display: grid;
+      gap: 6px;
+      font-weight: 700;
+    }
+
+    .field input {
+      width: 100%;
+      border: 2px solid #181818;
+      border-radius: 8px;
+      padding: 11px 12px;
+      font: inherit;
+    }
+
     #preview {
       display: none;
       width: 100%;
@@ -190,13 +210,43 @@
         Render a PNG preview and download the same template as PDF.
       </p>
 
+      <form id="config-form" class="config-form">
+        <label class="field" for="publishable-key">
+          Publishable key
+          <input
+            id="publishable-key"
+            name="publishable_key"
+            type="text"
+            autocomplete="off"
+            placeholder="pk_live_..."
+            required
+          />
+        </label>
+
+        <label class="field" for="template-id">
+          Template ID
+          <input
+            id="template-id"
+            name="template_id"
+            type="text"
+            autocomplete="off"
+            placeholder="tpl_..."
+            required
+          />
+        </label>
+
+        <button id="render-button" class="primary" type="submit">
+          Render template
+        </button>
+      </form>
+
       <div class="preview-box">
         <img id="preview" alt="Rendered report card" />
         <span id="placeholder">Your rendered template appears here.</span>
       </div>
 
       <p id="status" role="status" aria-live="polite">
-        Preparing render…
+        Enter your publishable key and template ID to get started.
       </p>
 
       <div class="actions">
@@ -208,7 +258,7 @@
           Download PNG
         </button>
 
-        <button id="download-pdf">
+        <button id="download-pdf" disabled>
           Download PDF
         </button>
       </div>
@@ -228,14 +278,11 @@
     const status = document.querySelector("#status");
     const preview = document.querySelector("#preview");
     const placeholder = document.querySelector("#placeholder");
+    const configForm = document.querySelector("#config-form");
+    const renderButton = document.querySelector("#render-button");
     const imageButton = document.querySelector("#download-image");
     const pdfButton = document.querySelector("#download-pdf");
-    
-    // configure your own templateId from 100PrintsWithMe dashboard
-    const templateId =
-      "template_1a2b3c4d5e6f7g8h9i0j"; // Replace with your actual template ID
-    
-    // Update the data object below to match your template's fields
+
     const data = {
       StudentName: "Krishna",
       StudentID: "STU123456",
@@ -263,37 +310,53 @@
         "Something went wrong while rendering.";
     }
 
-    if (location.protocol === "file:") {
+    let prints;
+    let activeTemplateId;
+    let imageResult;
 
-      status.className = "error";
-      status.textContent =
-        "Run this example using npm run dev instead of file://";
+    configForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
 
-    } else if (
-      typeof window.HundredPrints !== "function"
-    ) {
+      if (location.protocol === "file:") {
+        status.className = "error";
+        status.textContent =
+          "Run this example using npm run dev instead of file://";
+        return;
+      }
 
-      status.className = "error";
-      status.textContent =
-        "SDK bundle not found. Run npm run build.";
+      if (typeof window.HundredPrints !== "function") {
+        status.className = "error";
+        status.textContent =
+          "SDK bundle not found. Run npm run build.";
+        return;
+      }
 
-    } else {
+      const publishableKey =
+        document.querySelector("#publishable-key").value.trim();
+      activeTemplateId =
+        document.querySelector("#template-id").value.trim();
+      prints = new HundredPrints({ publishableKey });
 
-      const prints = new HundredPrints({
-        publishableKey: "your_publishable_key_here" // Replace with your actual publishable key
-      });
+      renderButton.disabled = true;
+      renderButton.textContent = "Rendering…";
+      imageButton.disabled = true;
+      pdfButton.disabled = true;
+      preview.style.display = "none";
+      placeholder.style.display = "block";
+      status.className = "";
+      status.textContent = "Rendering template…";
 
-      prints.renderTo(preview, {
-        templateId,
-        data,
+      try {
+        imageResult = await prints.renderTo(preview, {
+          templateId: activeTemplateId,
+          data,
 
-        output: {
-          format: "png",
-          side: "front",
-          quality: "high" 
-        }
-      })
-      .then(async (result) => {
+          output: {
+            format: "png",
+            side: "front",
+            quality: "high"
+          }
+        });
 
         await preview.decode();
 
@@ -301,45 +364,40 @@
         preview.style.display = "block";
 
         imageButton.disabled = false;
+        pdfButton.disabled = false;
         status.textContent = "Render complete ✓";
+      } catch (error) {
+        showError(error);
+      } finally {
+        renderButton.disabled = false;
+        renderButton.textContent = "Render template";
+      }
+    });
 
-        imageButton.addEventListener("click", () => {
-          result.download("report-card.png");
+    imageButton.addEventListener("click", () => {
+      imageResult?.download("report-card.png");
+    });
+
+    pdfButton.addEventListener("click", async () => {
+      try {
+        pdfButton.disabled = true;
+        pdfButton.textContent = "Generating PDF…";
+
+        const pdf = await prints.pdf({
+          templateId: activeTemplateId,
+          data,
+          includeBack: true,
+          quality: "high"
         });
 
-      })
-      .catch(showError);
-
-      pdfButton.addEventListener("click", async () => {
-
-        try {
-
-          pdfButton.disabled = true;
-          pdfButton.textContent = "Generating PDF…";
-
-          const pdf = await prints.pdf({
-            templateId,
-            data,
-            includeBack: true,
-            quality: "high"
-          });
-
-          pdf.download("report-card.pdf");
-
-        } catch (error) {
-
-          showError(error);
-
-        } finally {
-
-          pdfButton.disabled = false;
-          pdfButton.textContent = "Download PDF";
-
-        }
-
-      });
-
-    }
+        pdf.download("report-card.pdf");
+      } catch (error) {
+        showError(error);
+      } finally {
+        pdfButton.disabled = false;
+        pdfButton.textContent = "Download PDF";
+      }
+    });
   </script>
 </body>
 </html>

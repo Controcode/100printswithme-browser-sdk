@@ -10,6 +10,15 @@ export interface HundredPrintsOptions {
   baseUrl?: string;
 }
 
+export type TemplateRenderPayload = import('../api/types').SdkRenderResponse;
+
+/** Render a previously authorized template without a publishable key. */
+export interface HundredPrintsTemplateOptions {
+  templateData: TemplateRenderPayload;
+  publishableKey?: never;
+  baseUrl?: never;
+}
+
 export interface BaseRenderInput {
   templateId: string;
   data?: Record<string, unknown>;
@@ -58,6 +67,11 @@ export type PdfRenderRequest = BaseRenderInput & {
 export type DownloadInput = RenderInput & {
   filename?: string;
 };
+
+/** Direct-mode requests can omit the template ID because the instance owns its payload. */
+export type DirectInput<T extends BaseRenderInput> = Omit<T, 'templateId'> & { templateId?: string };
+export type ModeInput<Options, T extends BaseRenderInput> =
+  Options extends HundredPrintsTemplateOptions ? DirectInput<T> : T;
 
 export interface BasePublicRenderResult {
   blob: Blob;

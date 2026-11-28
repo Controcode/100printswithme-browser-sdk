@@ -43,6 +43,7 @@ try {
   const errors = [];
   const requestedFonts = [];
   const googleRequests = [];
+  let requestedTemplateId;
   page.on('pageerror', error => errors.push(error.message));
   await page.route('https://fonts.googleapis.com/**', route => {
     googleRequests.push(route.request().url());
@@ -60,14 +61,25 @@ try {
       body: readFileSync(resolve(frontendRoot, 'public/fonts', file)),
     });
   });
-  await page.route('https://api.100printswith.me/public/v1/sdk/render?**', route => route.fulfill({
-    status: 200,
-    contentType: 'application/json',
-    body: JSON.stringify({ template_data: fixture, fontManifest: [] }),
-  }));
+  await page.route('https://api.100printswith.me/public/v1/sdk/render?**', route => {
+    requestedTemplateId = new URL(route.request().url()).searchParams.get('template_id');
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ template_data: fixture, fontManifest: [] }),
+    });
+  });
   await page.goto(`http://127.0.0.1:${server.address().port}/examples/script-tag/`);
-  await page.waitForFunction(() => document.querySelector('#status')?.textContent !== 'Preparing render…', { timeout: 30000 });
-  const result = await page.locator('#badge').evaluate(image => ({
+  const renderWithCredentials = async () => {
+    await page.locator('#publishable-key').fill('pk_test_smoke');
+    await page.locator('#template-id').fill('tpl_smoke_test');
+    await page.locator('#render-button').click();
+    await page.waitForFunction(() =>
+      document.querySelector('#status')?.textContent === 'Render complete ✓' ||
+      document.querySelector('#status')?.classList.contains('error'));
+  };
+  await renderWithCredentials();
+  const result = await page.locator('#preview').evaluate(image => ({
     width: image.naturalWidth,
     height: image.naturalHeight,
     source: image.src.startsWith('blob:'),
@@ -76,8 +88,9 @@ try {
   const faces = await page.evaluate(() => [...document.fonts].map(face => ({
     family: face.family, weight: face.weight, style: face.style, status: face.status,
   })));
-  if (errors.length || !result.source || !result.width || !result.height || status !== 'Image rendered.') {
-    throw new Error(JSON.stringify({ errors, result, status }));
+  if (errors.length || !result.source || !result.width || !result.height ||
+      status !== 'Render complete ✓' || requestedTemplateId !== 'tpl_smoke_test') {
+    throw new Error(JSON.stringify({ errors, result, status, requestedTemplateId }));
   }
   for (const file of ['Inter.ttf', 'Montserrat.ttf', 'BebasNeue.ttf', 'PlayfairDisplay-BoldItalic.ttf']) {
     if (!requestedFonts.includes(`https://www.100printswith.me/fonts/${file}`)) {
@@ -100,7 +113,7 @@ try {
     body: JSON.stringify({ template_data: unknownFixture, fontManifest: [] }),
   }));
   await page.reload();
-  await page.waitForFunction(() => document.querySelector('#status')?.textContent === 'Image rendered.');
+  await renderWithCredentials();
   const fallbackFace = await page.evaluate(() => [...document.fonts].some(face =>
     face.family === 'Completely Unknown Family' && face.style === 'italic' && face.status === 'loaded'));
   if (!fallbackFace || !googleRequests.some(url => url.includes('Completely+Unknown+Family'))) {
@@ -115,14 +128,16 @@ try {
     body: JSON.stringify({ detail: 'Template access denied' }),
   }));
   await page.reload();
+  await renderWithCredentials();
   await page.waitForFunction(() => document.querySelector('#status')?.classList.contains('error'));
   const errorStatus = await page.locator('#status').textContent();
-  if (!errorStatus?.includes('Could not render image') || !errorStatus.includes('Template access denied')) {
+  if (errorStatus !== 'Rendering failed.') {
     throw new Error(`Render failure was not visible: ${errorStatus}`);
   }
   await page.goto(`file:///${resolve(sdkRoot, 'examples/script-tag/index.html').replaceAll('\\', '/')}`);
+  await renderWithCredentials();
   const fileStatus = await page.locator('#status').textContent();
-  if (!fileStatus?.includes('Serve this example over HTTP')) {
+  if (!fileStatus?.includes('Run this example using npm run dev instead of file://')) {
     throw new Error(`File-mode guidance was not visible: ${fileStatus}`);
   }
   console.log(JSON.stringify({ result, status, requestedFonts, googleRequests, fallbackFace, errorStatus, fileStatus }));

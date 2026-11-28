@@ -213,6 +213,45 @@ document.querySelector<HTMLImageElement>("#preview")!.src = image.url;
 
 Keys in `data` must match the dynamic fields configured in the template.
 
+### Initialize from authorized rendering JSON
+
+If your application backend has already retrieved an authorized template detail response, pass that **complete response object** directly. The SDK does not fetch the template again or require a publishable key in this mode. The same local renderer, font loader, and image loader are used.
+
+```ts
+import { HundredPrints, type TemplateRenderPayload } from "@100printswithme/browser-sdk";
+
+const templateData: TemplateRenderPayload = await yourBackend.getTemplateDetail("tpl_123");
+const prints = new HundredPrints({ templateData });
+
+const image = await prints.png({
+  data: { Name: "Rishabh Dev" },
+  side: "front",
+  quality: "high"
+});
+// When finished with the object URL:
+image.revoke();
+```
+
+The response must have this shape (the `template_data` object is the stored template, **not** the whole rendering response):
+
+```ts
+{
+  template_data: { /* stored template metadata and design JSON */ },
+  dimensions: { width: 856, height: 540, label: "Custom" },
+  backgroundColor: "#ffffff",
+  frontLayers: [ /* renderable layer objects */ ],
+  backLayers: [ /* optional back-side layers */ ],
+  fontManifest: [
+    { family: "Inter", weight: 400, style: "normal", url: "https://..." }
+  ],
+  sample_data: { /* optional sample values */ }
+}
+```
+
+`template_data`, positive dimensions, `frontLayers`, and `fontManifest` are required. `backLayers` may be omitted. The JSON constructor rejects missing or conflicting options. Direct-mode render calls do not need a template ID; keyed-mode calls still do. Supply font URLs and image URLs or data URLs reachable from the browser. External font and image hosts must allow browser access; fonts finish loading before rendering. `HundredPrints` reports invalid JSON as `HundredPrintsError` with code `INVALID_INPUT`.
+
+For legacy preview and bulk rendering, the same payload also works with `new BrowserSDK({ templateData })`; call `preview({ container })`, `renderBulk({ rows })`, or `render({ format: "png" })` without a template ID, and `destroy()` when finished. These local rendering methods make no authenticated backend request in direct mode. The SDK's only authenticated operation is template retrieval in key mode; supplying JSON does not grant API access or replace your backend's authorization and billing checks. The SDK does not perform usage reporting or telemetry requests.
+
 Use a browser-safe **publishable key**. Never expose a secret backend key in client-side code.
 
 `image.url` is a local object URL. It works for browser previews and downloads, but it is not a permanent public URL.

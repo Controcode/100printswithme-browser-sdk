@@ -8,6 +8,8 @@ import { collectTemplateFonts } from './fonts/template-fonts';
 import { cleanFontFamily } from './fonts/font-loader';
 import { 
   BrowserSDKOptions, 
+  BrowserSDKTemplateOptions,
+  BrowserModeInput,
   RenderOptions, 
   RenderResult, 
   BulkRenderOptions, 
@@ -16,6 +18,21 @@ import {
   DocumentTemplate,
   Layer
 } from './types';
+import type { SdkRenderResponse } from './api/types';
+
+function validateTemplatePayload(payload: unknown): asserts payload is SdkRenderResponse {
+  const data = payload as SdkRenderResponse | null;
+  if (!data || typeof data !== 'object' || Array.isArray(data) ||
+      !data.template_data || typeof data.template_data !== 'object' || Array.isArray(data.template_data) ||
+      !Array.isArray(data.frontLayers) ||
+      (data.backLayers !== undefined && !Array.isArray(data.backLayers)) ||
+      !Array.isArray(data.fontManifest) ||
+      !data.dimensions || typeof data.dimensions !== 'object' ||
+      !Number.isFinite(data.dimensions.width) || data.dimensions.width <= 0 ||
+      !Number.isFinite(data.dimensions.height) || data.dimensions.height <= 0) {
+    throw new Error('templateData must be a complete SDK rendering payload with template_data, dimensions, frontLayers, and fontManifest.');
+  }
+}
 
 async function scanAndLoadTemplateFonts(template: DocumentTemplate, fontLoader: FontLoader, backendManifest: any[] = []): Promise<void> {
   const genericFallbacks = await fontLoader.loadFonts(collectTemplateFonts(template,
@@ -49,30 +66,42 @@ async function scanAndLoadTemplateFonts(template: DocumentTemplate, fontLoader: 
 }
 
 /** @deprecated Use HundredPrints for new integrations. */
-export class BrowserSDK {
-  private apiClient: ApiClient;
+export class BrowserSDK<Options extends BrowserSDKOptions | BrowserSDKTemplateOptions = BrowserSDKOptions> {
+  private apiClient?: ApiClient;
   private templateCache: TemplateCache;
   private fontLoader: FontLoader;
+  private directTemplate?: SdkRenderResponse;
 
-  constructor(options: BrowserSDKOptions) {
-    if (!options.key) {
-      throw new Error('BrowserSDK requires a valid key');
+  constructor(options: Options) {
+    if (options && 'templateData' in options) {
+      if ('key' in options || 'baseUrl' in options) {
+        throw new Error('templateData cannot be combined with key or baseUrl.');
+      }
+      validateTemplatePayload(options.templateData);
+      this.directTemplate = JSON.parse(JSON.stringify(options.templateData)) as SdkRenderResponse;
+    } else {
+      if (!(options as BrowserSDKOptions)?.key) {
+        throw new Error('BrowserSDK requires a valid key');
+      }
+      const apiOptions = options as BrowserSDKOptions;
+      this.apiClient = new ApiClient({ key: apiOptions.key, baseUrl: apiOptions.baseUrl });
     }
-    
-    this.apiClient = new ApiClient({
-      key: options.key,
-      baseUrl: options.baseUrl
-    });
     
     this.templateCache = new TemplateCache();
     this.fontLoader = new FontLoader();
   }
 
-  private async fetchTemplateData(templateId: string) {
-    let data = this.templateCache.get(templateId);
+  private async fetchTemplateData(templateId?: string) {
+    if (this.directTemplate) {
+      return this.directTemplate;
+    }
+    if (!this.apiClient) {
+      throw new Error('BrowserSDK has been destroyed.');
+    }
+    let data = this.templateCache.get(templateId as string);
     if (!data) {
-      data = await this.apiClient.getTemplate(templateId);
-      this.templateCache.set(templateId, data);
+      data = await this.apiClient.getTemplate(templateId as string);
+      this.templateCache.set(templateId as string, data);
     }
     return data;
   }
@@ -94,38 +123,39 @@ export class BrowserSDK {
     } as DocumentTemplate;
   }
 
-  async render(options: RenderOptions): Promise<RenderResult> {
+  async render(options: BrowserModeInput<Options, RenderOptions>): Promise<RenderResult> {
     const response = await this.fetchTemplateData(options.templateId);
     const template = this.getTemplateFromResponse(response);
     
     await scanAndLoadTemplateFonts(template, this.fontLoader, response.fontManifest);
     
     const engine = new RenderEngine();
-    return engine.renderSingle(template, options, response.fontManifest);
+    return engine.renderSingle(template, options as RenderOptions, response.fontManifest);
   }
 
-  async renderBulk(options: BulkRenderOptions): Promise<BulkRenderResult> {
+  async renderBulk(options: BrowserModeInput<Options, BulkRenderOptions>): Promise<BulkRenderResult> {
     const response = await this.fetchTemplateData(options.templateId);
     const template = this.getTemplateFromResponse(response);
     
     await scanAndLoadTemplateFonts(template, this.fontLoader, response.fontManifest);
 
     const renderer = new BulkRenderer();
-    return renderer.renderBulk(template, options, response.fontManifest);
+    return renderer.renderBulk(template, options as BulkRenderOptions, response.fontManifest);
   }
 
-  async preview(options: PreviewOptions): Promise<HTMLCanvasElement> {
+  async preview(options: BrowserModeInput<Options, PreviewOptions>): Promise<HTMLCanvasElement> {
     const response = await this.fetchTemplateData(options.templateId);
     const template = this.getTemplateFromResponse(response);
     
     await scanAndLoadTemplateFonts(template, this.fontLoader, response.fontManifest);
 
     const engine = new RenderEngine();
-    return engine.renderPreview(template, options);
+    return engine.renderPreview(template, options as PreviewOptions);
   }
 
   destroy(): void {
     this.templateCache.clear();
     this.fontLoader.clearCache();
+    this.directTemplate = undefined;
   }
 }

@@ -3,6 +3,8 @@ import { HundredPrintsError } from '../public/errors';
 import { createImageResult, createPdfResult } from '../public/results';
 import type {
   HundredPrintsOptions,
+  HundredPrintsTemplateOptions,
+  DirectInput,
   ImageRenderFormat,
   ImageRenderResult,
   PdfRenderFormat,
@@ -19,12 +21,12 @@ const PDF_FORMATS = new Set<PdfRenderFormat>(['pdf', 'vector-pdf']);
 const QUALITIES = new Set<RenderQuality>(['draft', 'standard', 'high', 'ultra']);
 const SIDES = new Set<RenderSide>(['front', 'back']);
 
-function validateBaseInput(input: unknown): asserts input is RenderInput {
+function validateBaseInput(input: unknown, requireTemplateId: boolean): asserts input is RenderInput | DirectInput<RenderInput> {
   if (!input || typeof input !== 'object') {
     throw new HundredPrintsError('INVALID_INPUT', 'A render request object is required.');
   }
   const request = input as Record<string, any>;
-  if (typeof request.templateId !== 'string' || !request.templateId.trim()) {
+  if (requireTemplateId && (typeof request.templateId !== 'string' || !request.templateId.trim())) {
     throw new HundredPrintsError('INVALID_INPUT', 'templateId is required.');
   }
   if (request.data !== undefined && (!request.data || typeof request.data !== 'object' || Array.isArray(request.data))) {
@@ -79,14 +81,18 @@ function mapRenderError(error: unknown): HundredPrintsError {
 }
 
 export class RenderController {
-  private readonly sdk: BrowserSDK;
+  private readonly sdk: BrowserSDK<import('../types').BrowserSDKOptions | import('../types').BrowserSDKTemplateOptions>;
+  private readonly direct: boolean;
 
-  constructor(options: HundredPrintsOptions) {
-    this.sdk = new BrowserSDK({ key: options.publishableKey, baseUrl: options.baseUrl });
+  constructor(options: HundredPrintsOptions | HundredPrintsTemplateOptions) {
+    this.direct = 'templateData' in options;
+    this.sdk = 'templateData' in options
+      ? new BrowserSDK({ templateData: options.templateData })
+      : new BrowserSDK({ key: options.publishableKey, baseUrl: options.baseUrl });
   }
 
-  async render(input: RenderInput): Promise<PublicRenderResult> {
-    validateBaseInput(input);
+  async render(input: RenderInput | Omit<RenderInput, 'templateId'>): Promise<PublicRenderResult> {
+    validateBaseInput(input, !this.direct);
     validateOutput(input.output);
     const { output } = input;
     try {

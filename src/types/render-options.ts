@@ -39,3 +39,8 @@ export interface PreviewOptions {
   container: HTMLElement;
   scale?: number;
 }
+
+export type BrowserModeInput<Options, T extends { templateId: string }> =
+  Options extends import('./sdk-options').BrowserSDKTemplateOptions
+    ? Omit<T, 'templateId'> & { templateId?: string }
+    : T;

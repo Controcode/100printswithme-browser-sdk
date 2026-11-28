@@ -12,23 +12,37 @@ export declare interface BaseRenderInput {
     data?: Record<string, unknown>;
 }
 
+export declare type BrowserModeInput<Options, T extends {
+    templateId: string;
+}> = Options extends BrowserSDKTemplateOptions ? Omit<T, 'templateId'> & {
+    templateId?: string;
+} : T;
+
 /** @deprecated Use HundredPrints for new integrations. */
-export declare class BrowserSDK {
-    private apiClient;
+export declare class BrowserSDK<Options extends BrowserSDKOptions | BrowserSDKTemplateOptions = BrowserSDKOptions> {
+    private apiClient?;
     private templateCache;
     private fontLoader;
-    constructor(options: BrowserSDKOptions);
+    private directTemplate?;
+    constructor(options: Options);
     private fetchTemplateData;
     private getTemplateFromResponse;
-    render(options: RenderOptions): Promise<RenderResult>;
-    renderBulk(options: BulkRenderOptions): Promise<BulkRenderResult>;
-    preview(options: PreviewOptions): Promise<HTMLCanvasElement>;
+    render(options: BrowserModeInput<Options, RenderOptions>): Promise<RenderResult>;
+    renderBulk(options: BrowserModeInput<Options, BulkRenderOptions>): Promise<BulkRenderResult>;
+    preview(options: BrowserModeInput<Options, PreviewOptions>): Promise<HTMLCanvasElement>;
     destroy(): void;
 }
 
 export declare interface BrowserSDKOptions {
     key: string;
     baseUrl?: string;
+}
+
+/** A previously authorized, complete SDK rendering response. */
+export declare interface BrowserSDKTemplateOptions {
+    templateData: SdkRenderResponse;
+    key?: never;
+    baseUrl?: never;
 }
 
 export declare interface BulkData {
@@ -96,6 +110,11 @@ export declare type ChartSubtype = 'bar' | 'row' | 'categorical-bar' | 'categori
 
 export declare type ColumnType = 'text' | 'image' | 'qr' | 'date';
 
+/** Direct-mode requests can omit the template ID because the instance owns its payload. */
+export declare type DirectInput<T extends BaseRenderInput> = Omit<T, 'templateId'> & {
+    templateId?: string;
+};
+
 export declare type DocType = 'id-card' | 'certificate';
 
 export declare interface DocumentTemplate {
@@ -141,17 +160,17 @@ export declare interface EditorState {
     zoom: number;
 }
 
-export declare class HundredPrints {
+export declare class HundredPrints<Options extends HundredPrintsOptions | HundredPrintsTemplateOptions = HundredPrintsOptions> {
     private readonly controller;
-    constructor(options: HundredPrintsOptions);
-    render(input: ImageRenderRequest): Promise<ImageRenderResult>;
-    render(input: PdfRenderRequest): Promise<PdfRenderResult>;
-    png(input: ImageRenderInput): Promise<ImageRenderResult>;
-    jpeg(input: ImageRenderInput): Promise<ImageRenderResult>;
-    pdf(input: PdfRenderInput): Promise<PdfRenderResult>;
-    vectorPdf(input: PdfRenderInput): Promise<PdfRenderResult>;
-    renderTo(target: string | HTMLImageElement, input: ImageRenderRequest): Promise<ImageRenderResult>;
-    download(input: DownloadInput): Promise<void>;
+    constructor(options: Options);
+    render(input: ModeInput<Options, ImageRenderRequest>): Promise<ImageRenderResult>;
+    render(input: ModeInput<Options, PdfRenderRequest>): Promise<PdfRenderResult>;
+    png(input: ModeInput<Options, ImageRenderInput>): Promise<ImageRenderResult>;
+    jpeg(input: ModeInput<Options, ImageRenderInput>): Promise<ImageRenderResult>;
+    pdf(input: ModeInput<Options, PdfRenderInput>): Promise<PdfRenderResult>;
+    vectorPdf(input: ModeInput<Options, PdfRenderInput>): Promise<PdfRenderResult>;
+    renderTo(target: string | HTMLImageElement, input: ModeInput<Options, ImageRenderRequest>): Promise<ImageRenderResult>;
+    download(input: ModeInput<Options, DownloadInput>): Promise<void>;
     private resolveImageTarget;
 }
 
@@ -171,6 +190,13 @@ export declare interface HundredPrintsOptions {
     publishableKey: string;
     /** Override the API origin for self-hosted or development environments. */
     baseUrl?: string;
+}
+
+/** Render a previously authorized template without a publishable key. */
+export declare interface HundredPrintsTemplateOptions {
+    templateData: TemplateRenderPayload;
+    publishableKey?: never;
+    baseUrl?: never;
 }
 
 export declare type ImageRenderFormat = 'png' | 'jpeg';
@@ -282,6 +308,8 @@ export declare interface LogicRule {
     dateMathUnit?: 'days' | 'months' | 'years';
 }
 
+export declare type ModeInput<Options, T extends BaseRenderInput> = Options extends HundredPrintsTemplateOptions ? DirectInput<T> : T;
+
 export declare interface Operand {
     type: 'variable' | 'literal' | 'template' | 'node';
     value: string;
@@ -356,6 +384,26 @@ export declare type RenderSide = 'front' | 'back';
 
 export declare type RuleType = 'if' | 'else-if' | 'else' | 'compute' | 'output' | 'average' | 'round' | 'random' | 'text_format' | 'date_math';
 
+declare interface SdkRenderResponse {
+    /** Complete response from /public/v1/sdk/render or the Google add-on template detail endpoint. */
+    template_data: any;
+    dimensions: {
+        width: number;
+        height: number;
+        label: string;
+    };
+    backgroundColor: string;
+    frontLayers: any[];
+    backLayers?: any[];
+    fontManifest: {
+        family: string;
+        weight: number;
+        style?: 'normal' | 'italic';
+        url?: string;
+    }[];
+    sample_data?: any;
+}
+
 export declare interface SmartLogicConfig {
     rules: LogicRule[];
     fallback?: string;
@@ -383,5 +431,7 @@ export declare interface TableData {
     borderColor: string;
     borderWidth: number;
 }
+
+export declare type TemplateRenderPayload = SdkRenderResponse;
 
 export { }

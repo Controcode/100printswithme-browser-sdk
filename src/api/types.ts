@@ -8,6 +8,7 @@ export interface SdkRenderRequest {
 }
 
 export interface SdkRenderResponse {
+  /** Complete response from /public/v1/sdk/render or the Google add-on template detail endpoint. */
   template_data: any;
   dimensions: { width: number; height: number; label: string };
   backgroundColor: string;

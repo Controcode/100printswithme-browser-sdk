@@ -35,7 +35,7 @@ try {
     ctx.fillStyle = '#00f'; ctx.fillRect(20, 0, 20, 20);
     const photo = canvas.toDataURL('image/png');
     const frontLayers = [
-      { id: 'text', type: 'text', x: 5, y: 5, width: 100, height: 25, content: 'A\nB',
+      { id: 'text', type: 'text', x: 5, y: 5, width: 100, height: 25, content: '{{Name}}',
         fontFamily: fontDataUrl ? fontFamily : 'Arial', fontWeight: fontDataUrl ? 700 : 400,
         fontUrl: fontDataUrl, fontSize: 14, color: '#111', visible: true },
       ...(fontDataUrl ? [{ id: 'text-italic', type: 'text', x: 105, y: 5, width: 80, height: 25,
@@ -67,14 +67,19 @@ try {
       backgroundColor: '#ffffff', dimensions: { width: 200, height: 100, label: 'Test' },
       frontLayers, backLayers: [{ id: 'back-shape', type: 'shape', x: 20, y: 20,
         width: 100, height: 50, color: '#abc', visible: true }] },
+      dimensions: { width: 200, height: 100, label: 'Test' },
+      backgroundColor: '#ffffff', frontLayers, backLayers: [{ id: 'back-shape', type: 'shape', x: 20, y: 20,
+        width: 100, height: 50, color: '#abc', visible: true }],
       fontManifest: fontDataUrl ? [
         { family: fontFamily, weight: 700, style: 'normal', url: fontDataUrl },
         { family: fontFamily, weight: 700, style: 'italic', url: fontDataUrl },
       ] : [] };
     const originalFetch = window.fetch.bind(window);
     let fontFetchCount = 0;
+    let templateFetchCount = 0;
     window.fetch = async (input, init) => {
       if (String(input).startsWith('https://example.test/')) {
+        templateFetchCount++;
         return new Response(JSON.stringify(response), { status: 200, headers: { 'content-type': 'application/json' } });
       }
       if (fontDataUrl && String(input) === fontDataUrl) {
@@ -88,6 +93,13 @@ try {
     const png = await sdk.render({ templateId: 'fixture', format: 'png', quality: 'draft' });
     const coldRenderMs = performance.now() - coldStartedAt;
     const coldFontFetchCount = fontFetchCount;
+    const directSdk = new window.BrowserSDK.BrowserSDK({ templateData: response });
+    const directPng = await directSdk.render({ format: 'png', quality: 'draft' });
+    const otherResponse = JSON.parse(JSON.stringify(response));
+    otherResponse.backgroundColor = '#ff0000';
+    const otherDirectSdk = new window.BrowserSDK.BrowserSDK({ templateData: otherResponse });
+    const otherDirectPng = await otherDirectSdk.render({ format: 'png', quality: 'draft' });
+    const directFetchCount = templateFetchCount;
     const pngWarm = await sdk.render({ templateId: 'fixture', format: 'png', quality: 'draft' });
     const pngStandard = await sdk.render({ templateId: 'fixture', format: 'png', quality: 'standard' });
     const warmFontFetchCount = fontFetchCount;
@@ -98,7 +110,10 @@ try {
     const back = await sdk.render({ templateId: 'fixture', format: 'png', side: 'back', quality: 'draft' });
     const host = document.createElement('div'); document.body.appendChild(host);
     const preview = await sdk.preview({ templateId: 'fixture', container: host });
+    const directPreview = await directSdk.preview({ container: host });
     const bulk = await sdk.renderBulk({ templateId: 'fixture', rows: [{ name: 'One' }],
+      format: 'vector-pdf', mode: 'merged', quality: 'draft' });
+    const directBulk = await directSdk.renderBulk({ rows: [{ name: 'One' }],
       format: 'vector-pdf', mode: 'merged', quality: 'draft' });
     const zipped = await sdk.renderBulk({ templateId: 'fixture', rows: [{ name: 'One' }],
       format: 'vector-pdf', mode: 'zip', quality: 'draft' });
@@ -106,6 +121,10 @@ try {
     if (typeof window.HundredPrints !== 'function') throw new Error('window.HundredPrints is not a constructor');
     const hp = new window.HundredPrints({ publishableKey: 'pk_test', baseUrl: 'https://example.test' });
     const v2Front = await hp.png({ templateId: 'fixture', data: { Name: 'V2' }, side: 'front', quality: 'draft' });
+    const directHp = new window.HundredPrints({ templateData: response });
+    const directV2Front = await directHp.png({ data: { Name: 'V2' }, side: 'front', quality: 'draft' });
+    const directV2Other = await directHp.png({ data: { Name: 'Other' }, side: 'front', quality: 'draft' });
+    const directV2Pdf = await directHp.pdf({ includeBack: true, quality: 'draft' });
     const v2Back = await hp.png({ templateId: 'fixture', side: 'back', quality: 'draft' });
     const v2Jpeg = await hp.jpeg({ templateId: 'fixture', side: 'front', quality: 'draft' });
     const v2PdfFront = await hp.pdf({ templateId: 'fixture', includeBack: false, quality: 'draft' });
@@ -116,10 +135,16 @@ try {
     const v2RenderedTo = await hp.renderTo('#v2-target', {
       templateId: 'fixture', output: { format: 'jpeg', side: 'front', quality: 'draft' },
     });
+    const directTarget = document.createElement('img'); document.body.appendChild(directTarget);
+    const directRenderedTo = await directHp.renderTo(directTarget, {
+      output: { format: 'jpeg', side: 'front', quality: 'draft' },
+    });
     let downloadClicks = 0;
     const originalAnchorClick = HTMLAnchorElement.prototype.click;
     HTMLAnchorElement.prototype.click = function () { downloadClicks++; };
     await hp.download({ templateId: 'fixture', output: { format: 'pdf', includeBack: true, quality: 'draft' }, filename: 'fixture.pdf' });
+    const keyedDownloadClicks = downloadClicks;
+    await directHp.download({ output: { format: 'pdf', includeBack: true, quality: 'draft' }, filename: 'direct.pdf' });
     HTMLAnchorElement.prototype.click = originalAnchorClick;
     await new Promise(resolve => setTimeout(resolve, 0));
     let invalidSideCode = null;
@@ -136,6 +161,14 @@ try {
     };
     const coldPixels = pixelData(pngBitmap);
     const warmPixels = pixelData(warmBitmap);
+    const directPixels = pixelData(await createImageBitmap(directPng.blob));
+    const otherDirectPixels = pixelData(await createImageBitmap(otherDirectPng.blob));
+    const directV2Pixels = pixelData(await createImageBitmap(directV2Front.blob));
+    const directEqual = coldPixels.length === directPixels.length && coldPixels.every((value, index) => value === directPixels[index]);
+    const instancesIndependent = directPixels.some((value, index) => value !== otherDirectPixels[index]);
+    const directV2Equal = pixelData(await createImageBitmap(v2Front.blob)).every((value, index) => value === directV2Pixels[index]);
+    const directV2OtherPixels = pixelData(await createImageBitmap(directV2Other.blob));
+    const dynamicChanged = directV2Pixels.some((value, index) => value !== directV2OtherPixels[index]);
     const coldWarmEqual = coldPixels.length === warmPixels.length && coldPixels.every((value, index) => value === warmPixels[index]);
     const standardBitmap = await createImageBitmap(pngStandard.blob);
     const highBitmap = await createImageBitmap(pngHigh.blob);
@@ -164,10 +197,15 @@ try {
         vector: { format: v2Vector.format, pages: v2Vector.pages },
         generic: { format: v2Generic.format, side: v2Generic.side },
         renderTo: { assigned: target.src === v2RenderedTo.url, format: v2RenderedTo.format },
-        downloadClicks,
+        downloadClicks: keyedDownloadClicks,
         invalidSideCode,
       },
       fontFixture: !!fontDataUrl,
+      direct: { directEqual, directV2Equal, dynamicChanged, instancesIndependent, directFetchCount,
+        renderToAssigned: directTarget.src === directRenderedTo.url, downloadClicks,
+        pdfHeader: await pdfHeader(directV2Pdf.blob), pdfPages: directV2Pdf.pages,
+        bulkHeader: await pdfHeader(directBulk.blob), bulkBytes: directBulk.blob.size,
+        previewWidth: directPreview.width, previewHeight: directPreview.height },
       fontReadiness: fontDataUrl ? {
         coldRenderMs,
         coldFontFetchCount,
@@ -183,6 +221,7 @@ try {
   }, { fontDataUrl, fontFamily });
   if (result.png.width !== 200 || result.png.height !== 100 || result.pngStandard.width !== 400 || result.pngStandard.height !== 200 || result.pngHigh.width !== 800 || result.pngHigh.height !== 400 || result.pngUltra.width !== 1600 || result.pngUltra.height !== 800) throw new Error('PNG dimensions differ from quality settings');
   if (result.raster.header !== '%PDF-' || result.vector.header !== '%PDF-' || result.bulk.header !== '%PDF-') throw new Error('Invalid PDF output');
+  if (!result.direct.directEqual || !result.direct.directV2Equal || !result.direct.dynamicChanged || !result.direct.instancesIndependent || result.direct.directFetchCount !== 1 || !result.direct.renderToAssigned || result.direct.downloadClicks !== 2 || result.direct.pdfHeader !== '%PDF-' || result.direct.pdfPages !== 2 || result.direct.bulkHeader !== '%PDF-' || !result.direct.bulkBytes || result.direct.previewWidth !== 200 || result.direct.previewHeight !== 100) throw new Error('Direct template parity failed');
   if (result.vector.pages !== 2) throw new Error('Vector PDF did not contain front and back pages');
   if (!result.zipped.header.startsWith('PK\u0003\u0004')) throw new Error('Bulk ZIP is invalid');
   if (result.preview.width !== 200 || result.preview.height !== 100 || result.back.type !== 'image/png') throw new Error('Preview or back render failed');
