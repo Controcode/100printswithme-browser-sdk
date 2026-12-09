@@ -40,6 +40,7 @@ The v2 API handles template loading, dynamic field replacement, fonts, rendering
 - Framework agnostic
 - No backend renderer required for browser-side generation
 - Legacy `BrowserSDK` compatibility for existing v1 integrations
+- Direct initialization from an authorized template rendering JSON response
 
 ---
 
@@ -213,26 +214,44 @@ document.querySelector<HTMLImageElement>("#preview")!.src = image.url;
 
 Keys in `data` must match the dynamic fields configured in the template.
 
+Use a browser-safe **publishable key**. Never expose a secret backend key in client-side code. `image.url` is a temporary local object URL; call `image.revoke()` after the preview or download no longer needs it.
+
 ### Initialize from authorized rendering JSON
 
-If your application backend has already retrieved an authorized template detail response, pass that **complete response object** directly. The SDK does not fetch the template again or require a publishable key in this mode. The same local renderer, font loader, and image loader are used.
+Use this mode when your application backend has already authorized access to a template and returns the **complete rendering response**. The browser SDK does not request that template again. Direct mode needs neither a publishable key nor a template ID in the constructor or render calls.
+
+This mode is available in this SDK checkout's built package. Until a published release includes it, build this checkout with `npm run build` and install it from the consuming project with `npm install C:/fun/sdk` rather than relying on the published npm or CDN version.
 
 ```ts
-import { HundredPrints, type TemplateRenderPayload } from "@100printswithme/browser-sdk";
+import {
+  HundredPrints,
+  type TemplateRenderPayload
+} from "@100printswithme/browser-sdk";
 
-const templateData: TemplateRenderPayload = await yourBackend.getTemplateDetail("tpl_123");
-const prints = new HundredPrints({ templateData });
+// Replace this URL with your application's authorized template-detail endpoint.
+// It must return the complete rendering response described below.
+const response = await fetch("/your-app/authorized-template-detail", {
+  credentials: "include"
+});
+if (!response.ok) throw new Error(`Template request failed: ${response.status}`);
 
-const image = await prints.png({
+const templateData: TemplateRenderPayload = await response.json();
+const direct = new HundredPrints({ templateData });
+
+const image = await direct.png({
   data: { Name: "Rishabh Dev" },
   side: "front",
   quality: "high"
 });
-// When finished with the object URL:
-image.revoke();
+
+const preview = document.querySelector<HTMLImageElement>("#preview")!;
+preview.src = image.url;
+// Keep the object URL until the preview is no longer needed.
+// Later, after removing or replacing the preview:
+// image.revoke();
 ```
 
-The response must have this shape (the `template_data` object is the stored template, **not** the whole rendering response):
+The `templateData` value is the parsed response object, **not** a JSON string and **not** its `template_data` field alone. The existing SDK endpoint and the Google Sheets add-on template-detail endpoint return this structure:
 
 ```ts
 {
@@ -240,7 +259,7 @@ The response must have this shape (the `template_data` object is the stored temp
   dimensions: { width: 856, height: 540, label: "Custom" },
   backgroundColor: "#ffffff",
   frontLayers: [ /* renderable layer objects */ ],
-  backLayers: [ /* optional back-side layers */ ],
+  backLayers: [ /* back-side layers, if any */ ],
   fontManifest: [
     { family: "Inter", weight: 400, style: "normal", url: "https://..." }
   ],
@@ -248,21 +267,74 @@ The response must have this shape (the `template_data` object is the stored temp
 }
 ```
 
-`template_data`, positive dimensions, `frontLayers`, and `fontManifest` are required. `backLayers` may be omitted. The JSON constructor rejects missing or conflicting options. Direct-mode render calls do not need a template ID; keyed-mode calls still do. Supply font URLs and image URLs or data URLs reachable from the browser. External font and image hosts must allow browser access; fonts finish loading before rendering. `HundredPrints` reports invalid JSON as `HundredPrintsError` with code `INVALID_INPUT`.
+`template_data` must be an object, `dimensions.width` and `dimensions.height` must be positive numbers, and `frontLayers` and `fontManifest` must be arrays. `backLayers` may be omitted or be an array; an empty `fontManifest` is valid. Pass the full backend response as-is. The SDK does not parse raw stored template JSON or construct a font manifest for you.
 
-For legacy preview and bulk rendering, the same payload also works with `new BrowserSDK({ templateData })`; call `preview({ container })`, `renderBulk({ rows })`, or `render({ format: "png" })` without a template ID, and `destroy()` when finished. These local rendering methods make no authenticated backend request in direct mode. The SDK's only authenticated operation is template retrieval in key mode; supplying JSON does not grant API access or replace your backend's authorization and billing checks. The SDK does not perform usage reporting or telemetry requests.
+#### Render with a direct-mode client
 
-Use a browser-safe **publishable key**. Never expose a secret backend key in client-side code.
-
-`image.url` is a local object URL. It works for browser previews and downloads, but it is not a permanent public URL.
-
-Call:
+All `HundredPrints` local methods use the instance's supplied template. Dynamic `data` keys must match fields in that template.
 
 ```ts
-image.revoke();
+const front = await direct.png({ data: { Name: "Rishabh Dev" }, side: "front" });
+const back = await direct.jpeg({ data: { Name: "Rishabh Dev" }, side: "back" });
+const pdf = await direct.pdf({ data: { Name: "Rishabh Dev" }, includeBack: true });
+const vector = await direct.vectorPdf({ data: { Name: "Rishabh Dev" } });
+
+// The generic API and helpers also omit templateId in direct mode.
+const result = await direct.render({
+  data: { Name: "Rishabh Dev" },
+  output: { format: "png", side: "front", quality: "high" }
+});
+const shown = await direct.renderTo("#preview", {
+  data: { Name: "Rishabh Dev" },
+  output: { format: "png", side: "front" }
+});
+await direct.download({
+  data: { Name: "Rishabh Dev" },
+  output: { format: "pdf", includeBack: true },
+  filename: "document.pdf"
+});
+
+// Revoke result URLs when no preview or download needs them.
+front.revoke();
+back.revoke();
+pdf.revoke();
+vector.revoke();
+result.revoke();
+// Revoke `shown` after the #preview image is removed or replaced.
 ```
 
-after the page no longer needs it.
+PNG and JPEG require `side: "front" | "back"`. PDF defaults to the front; `includeBack: true` adds a back page when one exists. `download()` cleans up its temporary object URL. The other result objects expose `blob`, `url`, `download()`, and `revoke()`; image results also have `width`, `height`, and `side`, while PDF results have `pages`.
+
+#### Preview and bulk rendering
+
+The original `BrowserSDK` exposes `preview()` and `renderBulk()` as well as `render()`. It accepts the same complete response without a key or ID:
+
+```ts
+import { BrowserSDK } from "@100printswithme/browser-sdk";
+
+const sdk = new BrowserSDK({ templateData });
+const container = document.querySelector<HTMLElement>("#canvas-container")!;
+const canvas = await sdk.preview({
+  container,
+  payload: { Name: "Rishabh Dev" }
+});
+
+const batch = await sdk.renderBulk({
+  rows: [{ Name: "Rishabh Dev" }, { Name: "Maya Lin" }],
+  format: "pdf",
+  mode: "merged"
+});
+console.log(canvas.width, batch.filename, batch.blob);
+sdk.destroy();
+```
+
+`renderBulk()` returns a `blob`, `filename`, and `sizeKB`. Use `mode: "zip"` for separate files. The legacy `render()` uses `payload` instead of `data`, for example `sdk.render({ payload: { Name: "Rishabh Dev" }, format: "png", side: "front" })`. Call `destroy()` when finished with a `BrowserSDK` instance.
+
+#### Direct-mode errors and resources
+
+`HundredPrints` rejects an incomplete payload or conflicting `templateData` and `publishableKey` options with `HundredPrintsError` code `INVALID_INPUT`. A render waits for required fonts before drawing. Template font and image URLs must be reachable from the browser and, where applicable, allow cross-origin requests. Resource failures retain the SDK's existing error or fallback behavior.
+
+Direct JSON is an alternative source of rendering data, not a way to authenticate to the backend. Your backend must authorize the template-detail response before returning it. The SDK's authenticated template retrieval remains available in publishable-key mode; direct mode makes no template retrieval, usage-reporting, or telemetry request.
 
 ---
 
