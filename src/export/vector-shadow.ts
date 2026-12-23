@@ -39,6 +39,7 @@
  */
 
 import { Layer } from '../types';
+import { BoundedLruCache, cacheKeyDigest, type BoundedCacheStats } from './bounded-cache';
 
 /** A shadow, in design pixels — the same units the PDF page is drawn in. */
 export interface ShadowSpec {
@@ -197,19 +198,65 @@ export function konvaFontShorthand(konvaFontStyle: string, fontSize: number, fon
  * registry on the source string (`_imageRegistry[src]`), so a shadow that
  * repeats across records is embedded in the file exactly once.
  */
-const shadowCache = new Map<string, ShadowRaster | null>();
-const SHADOW_CACHE_LIMIT = 120;
+export const SHADOW_CACHE_LIMIT = 120;
+export const SHADOW_CACHE_MAX_BYTES = 24 * 1024 * 1024;
+export const IMAGE_CACHE_LIMIT = 32;
+export const IMAGE_CACHE_MAX_BYTES = 32 * 1024 * 1024;
 
-/** Frees the cached shadow rasters. Called alongside `clearFontCache()`. */
+export interface ShadowCacheStats {
+  shadowCache: BoundedCacheStats;
+  imageCache: BoundedCacheStats;
+}
+
+export interface ShadowCacheStore {
+  shadowCache: BoundedLruCache<ShadowRaster | null>;
+  imageCache: BoundedLruCache<HTMLImageElement | null>;
+  clear(): void;
+  getStats(): ShadowCacheStats;
+}
+
+export function createShadowCacheStore(): ShadowCacheStore {
+  const shadowCache = new BoundedLruCache<ShadowRaster | null>({
+    maxEntries: SHADOW_CACHE_LIMIT,
+    maxBytes: SHADOW_CACHE_MAX_BYTES,
+    maxEntryBytes: 8 * 1024 * 1024,
+  });
+  const imageCache = new BoundedLruCache<HTMLImageElement | null>({
+    maxEntries: IMAGE_CACHE_LIMIT,
+    maxBytes: IMAGE_CACHE_MAX_BYTES,
+    maxEntryBytes: 16 * 1024 * 1024,
+    onEvict: (img) => {
+      if (img) {
+        img.onload = null;
+        img.onerror = null;
+      }
+    },
+  });
+
+  return {
+    shadowCache,
+    imageCache,
+    clear() {
+      shadowCache.clear();
+      imageCache.clear();
+    },
+    getStats() {
+      return {
+        shadowCache: shadowCache.getStats(),
+        imageCache: imageCache.getStats(),
+      };
+    },
+  };
+}
+
+const defaultShadowCacheStore = createShadowCacheStore();
+
+/** Frees the cached shadow rasters in the default fallback store. */
 export function clearShadowCache(): void {
-  shadowCache.clear();
-  imageCache.clear();
+  defaultShadowCacheStore.clear();
 }
 
 // ── Decoded images, for alpha-accurate silhouettes ─────────────────────────
-
-const imageCache = new Map<string, HTMLImageElement | null>();
-const IMAGE_CACHE_LIMIT = 60;
 
 /**
  * Decodes an image so its alpha can be used as a silhouette.
@@ -219,14 +266,23 @@ const IMAGE_CACHE_LIMIT = 60;
  * server that sends no CORS headers simply fails to load. The caller can still
  * shadow a visible border without inventing a box behind transparent artwork.
  */
-export function loadShadowImage(src: string): Promise<HTMLImageElement | null> {
+export function loadShadowImage(
+  src: string,
+  store: ShadowCacheStore = defaultShadowCacheStore,
+): Promise<HTMLImageElement | null> {
   if (!src || typeof document === 'undefined') return Promise.resolve(null);
-  if (imageCache.has(src)) return Promise.resolve(imageCache.get(src) || null);
+  const cacheKey = cacheKeyDigest(src);
+  if (store.imageCache.has(cacheKey)) {
+    return Promise.resolve(store.imageCache.get(cacheKey) ?? null);
+  }
+  store.imageCache.recordMiss();
 
   return new Promise(resolve => {
     const done = (img: HTMLImageElement | null) => {
-      if (imageCache.size >= IMAGE_CACHE_LIMIT) imageCache.clear();
-      imageCache.set(src, img);
+      const bytes = img
+        ? Math.max(256, (img.naturalWidth || img.width || 1) * (img.naturalHeight || img.height || 1) * 4)
+        : 64;
+      store.imageCache.set(cacheKey, img, bytes);
       resolve(img);
     };
     try {
@@ -242,7 +298,7 @@ export function loadShadowImage(src: string): Promise<HTMLImageElement | null> {
 }
 
 /** Keeps a pathological template from allocating a huge canvas. */
-const MAX_SHADOW_PIXELS = 4096 * 4096;
+export const MAX_SHADOW_PIXELS = 4096 * 4096;
 
 /**
  * Soft ceiling on a single shadow raster. Above this the sample rate drops
@@ -250,6 +306,35 @@ const MAX_SHADOW_PIXELS = 4096 * 4096;
  * exactly the point at which extra resolution stops being visible.
  */
 const SHADOW_PIXEL_BUDGET = 2_500_000;
+
+/** Extra padding around a silhouette so a soft Gaussian glow never hits the raster edge. */
+export function computeShadowPadding(spec: ShadowSpec): number {
+  return Math.ceil(spec.blur * 2 + Math.max(Math.abs(spec.offsetX), Math.abs(spec.offsetY)) + 2);
+}
+
+/**
+ * Shared resolution policy for shadow silhouettes and output rasters.
+ * Matches `buildShadowRaster`'s adaptive 2–4× rate capped by `SHADOW_PIXEL_BUDGET`.
+ */
+export function computeShadowSampleRate(
+  boundsWidth: number,
+  boundsHeight: number,
+  spec: ShadowSpec,
+): number {
+  const pad = computeShadowPadding(spec);
+  const boxW = Math.max(1, boundsWidth + pad * 2);
+  const boxH = Math.max(1, boundsHeight + pad * 2);
+  let ratio = spec.blur <= 4 ? 4 : spec.blur <= 12 ? 3 : 2;
+  while (ratio > 1 && boxW * ratio * boxH * ratio > SHADOW_PIXEL_BUDGET) ratio -= 1;
+  return ratio;
+}
+
+/** Explicitly release a temporary canvas's backing store. */
+export function releaseShadowCanvas(canvas: HTMLCanvasElement | null | undefined): void {
+  if (!canvas) return;
+  canvas.width = 0;
+  canvas.height = 0;
+}
 
 function createCanvas(w: number, h: number): HTMLCanvasElement | null {
   if (typeof document === 'undefined') return null;
@@ -507,23 +592,51 @@ function traceSilhouette(ctx: CanvasRenderingContext2D, sil: ShadowSilhouette): 
  * culling a draw whose ink lands outside the bitmap; that is not worth trading
  * a sub-visible fringe for a silent no-shadow failure on some browser.
  */
-export function renderShadowRaster(sil: ShadowSilhouette, spec: ShadowSpec): ShadowRaster | null {
-  // `image` holds a decoded bitmap, which cannot be serialised — its `key`
-  // carries the identity instead.
-  const cacheKey = JSON.stringify([sil, spec], (k, v) => (k === 'image' ? undefined : v));
-  if (shadowCache.has(cacheKey)) return shadowCache.get(cacheKey) || null;
+function shadowCacheKey(sil: ShadowSilhouette, spec: ShadowSpec): string {
+  // `image` holds a decoded bitmap or canvas, which cannot be serialised — its `key`
+  // carries the identity instead (digested to avoid pinning large Base64 strings).
+  return JSON.stringify([sil, spec], (k, v) => {
+    if (k === 'image') return undefined;
+    if (k === 'key' && typeof v === 'string') return cacheKeyDigest(v);
+    return v;
+  });
+}
 
+export function peekShadowCache(
+  sil: ShadowSilhouette,
+  spec: ShadowSpec,
+  store: ShadowCacheStore = defaultShadowCacheStore,
+): { hit: true; raster: ShadowRaster | null } | { hit: false } {
+  const cacheKey = shadowCacheKey(sil, spec);
+  if (store.shadowCache.has(cacheKey)) {
+    return { hit: true, raster: store.shadowCache.get(cacheKey) ?? null };
+  }
+  return { hit: false };
+}
+
+export function renderShadowRaster(
+  sil: ShadowSilhouette,
+  spec: ShadowSpec,
+  store: ShadowCacheStore = defaultShadowCacheStore,
+): ShadowRaster | null {
+  const cacheKey = shadowCacheKey(sil, spec);
+  if (store.shadowCache.has(cacheKey)) return store.shadowCache.get(cacheKey) ?? null;
+
+  store.shadowCache.recordMiss();
   const result = buildShadowRaster(sil, spec);
-  if (shadowCache.size >= SHADOW_CACHE_LIMIT) shadowCache.clear();
-  shadowCache.set(cacheKey, result);
+  const bytes = result ? Math.max(256, result.dataUrl.length * 2) : 64;
+  store.shadowCache.set(cacheKey, result, bytes);
   return result;
 }
 
 function buildShadowRaster(sil: ShadowSilhouette, spec: ShadowSpec): ShadowRaster | null {
+  let scratch: HTMLCanvasElement | null = null;
+  let silCanvas: HTMLCanvasElement | null = null;
+  let canvas: HTMLCanvasElement | null = null;
   try {
     // A scratch context is needed to measure glyphs before the real canvas can
     // be sized.
-    const scratch = createCanvas(8, 8);
+    scratch = createCanvas(8, 8);
     const measureCtx = scratch ? scratch.getContext('2d') : null;
 
     const bounds = silhouetteBounds(sil, measureCtx);
@@ -533,7 +646,7 @@ function buildShadowRaster(sil: ShadowSilhouette, spec: ShadowSpec): ShadowRaste
     // blur. 2x plus the offset plus a pixel of slack guarantees the raster's
     // own edge is fully transparent — that is what keeps a soft glow from
     // showing a rectangular boundary.
-    const pad = Math.ceil(spec.blur * 2 + Math.max(Math.abs(spec.offsetX), Math.abs(spec.offsetY)) + 2);
+    const pad = computeShadowPadding(spec);
 
     const boxX = bounds.x - pad;
     const boxY = bounds.y - pad;
@@ -543,15 +656,14 @@ function buildShadowRaster(sil: ShadowSilhouette, spec: ShadowSpec): ShadowRaste
     // Sharper shadows need more samples; big soft ones need fewer. A Gaussian
     // is low-frequency by nature, so dropping the sample rate on a large blur
     // costs nothing visible while keeping the embedded PNG small.
-    let ratio = spec.blur <= 4 ? 4 : spec.blur <= 12 ? 3 : 2;
-    while (ratio > 1 && boxW * ratio * boxH * ratio > SHADOW_PIXEL_BUDGET) ratio -= 1;
+    const ratio = computeShadowSampleRate(bounds.width, bounds.height, spec);
 
     const pxW = Math.max(1, Math.ceil(boxW * ratio));
     const pxH = Math.max(1, Math.ceil(boxH * ratio));
     if (pxW * pxH > MAX_SHADOW_PIXELS) return null;
 
     // ── Pass A: the silhouette, clipped, on its own canvas ────────────────
-    const silCanvas = createCanvas(pxW, pxH);
+    silCanvas = createCanvas(pxW, pxH);
     if (!silCanvas) return null;
     const silCtx = silCanvas.getContext('2d');
     if (!silCtx) return null;
@@ -563,7 +675,7 @@ function buildShadowRaster(sil: ShadowSilhouette, spec: ShadowSpec): ShadowRaste
     silCtx.fillStyle = '#000000';
     traceSilhouette(silCtx, sil);
 
-    const canvas = createCanvas(pxW, pxH);
+    canvas = createCanvas(pxW, pxH);
     if (!canvas) return null;
     const ctx = canvas.getContext('2d');
     if (!ctx) return null;
@@ -591,5 +703,9 @@ function buildShadowRaster(sil: ShadowSilhouette, spec: ShadowSpec): ShadowRaste
   } catch (err) {
     console.warn('[VectorPDF] Shadow rasterization failed:', err);
     return null;
+  } finally {
+    releaseShadowCanvas(silCanvas);
+    releaseShadowCanvas(canvas);
+    releaseShadowCanvas(scratch);
   }
 }

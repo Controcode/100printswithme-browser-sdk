@@ -4,6 +4,7 @@ import { renderSingleRecord, preloadTemplateImages } from './render-engine';
 import { createJsPDFInstance, addDataUrlToJsPDF } from '../export/pdf-exporter';
 import { dataUrlToBlob } from '../export/png-exporter';
 import { renderVectorPdf } from '../export/vector-pdf-renderer';
+import type { VectorPdfCacheContext } from '../export/vector-cache';
 import type { VectorFontManifestItem } from '../export/vector-fonts';
 
 const SCALE_MAP: Record<string, number> = {
@@ -14,7 +15,12 @@ const SCALE_MAP: Record<string, number> = {
 };
 
 export class BulkRenderer {
-  async renderBulk(template: DocumentTemplate, options: BulkRenderOptions, fontManifest: VectorFontManifestItem[] = []): Promise<BulkRenderResult> {
+  async renderBulk(
+    template: DocumentTemplate,
+    options: BulkRenderOptions,
+    fontManifest: VectorFontManifestItem[] = [],
+    cacheContext?: VectorPdfCacheContext,
+  ): Promise<BulkRenderResult> {
     const rows = options.rows;
     const totalRecords = rows.length;
     const format = options.format || 'pdf';
@@ -40,7 +46,7 @@ export class BulkRenderer {
           if (template.backLayers?.length) pages.push({ layers: template.backLayers, rowData: rows[i], assetMap });
           onProgress?.(i + 1, rows.length, String(rows[i].Name || rows[i].name || `Record_${i + 1}`));
         }
-        const blob = await renderVectorPdf(template, pages, scale, fontManifest);
+        const blob = await renderVectorPdf(template, pages, scale, fontManifest, cacheContext);
         return { blob, filename: `${templateName}_Export.pdf`, sizeKB: Math.round(blob.size / 1024) };
       }
       const JSZip = (await import('jszip')).default;
@@ -51,7 +57,7 @@ export class BulkRenderer {
         const assetMap = await preloadTemplateImages(allLayers, row);
         const pages = [{ layers: template.frontLayers || [], rowData: row, assetMap }];
         if (template.backLayers?.length) pages.push({ layers: template.backLayers, rowData: row, assetMap });
-        const blob = await renderVectorPdf(template, pages, scale, fontManifest);
+        const blob = await renderVectorPdf(template, pages, scale, fontManifest, cacheContext);
         const rawName = String(row.Name || row.name || `Record_${i + 1}`).replace(/[^\w\d\-_ ]/g, '_').trim();
         const count = usedNames.get(rawName) || 0;
         usedNames.set(rawName, count + 1);

@@ -1,4 +1,5 @@
 import { BrowserSDK } from '../browser-sdk';
+import type { VectorPdfCacheStats } from '../export/vector-cache';
 import { HundredPrintsError } from '../public/errors';
 import { createImageResult, createPdfResult } from '../public/results';
 import type {
@@ -123,5 +124,14 @@ export class RenderController {
     } catch (error) {
       throw mapRenderError(error);
     }
+  }
+
+  /** @internal */
+  getCacheStats(): VectorPdfCacheStats {
+    return this.sdk.getCacheStats();
+  }
+
+  destroy(): void {
+    this.sdk.destroy();
   }
 }

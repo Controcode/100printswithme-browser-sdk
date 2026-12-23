@@ -7,6 +7,7 @@ import { dataUrlToBlob } from '../export/png-exporter';
 import { loadImage } from '../assets/asset-loader';
 import { isDynamicTextLayer } from './smart-text-sizing';
 import { renderVectorPdf } from '../export/vector-pdf-renderer';
+import type { VectorPdfCacheContext } from '../export/vector-cache';
 import type { VectorFontManifestItem } from '../export/vector-fonts';
 import {
   renderShapeLayer,
@@ -211,7 +212,12 @@ export async function preloadTemplateImages(
 }
 
 export class RenderEngine {
-  async renderSingle(template: DocumentTemplate, options: RenderOptions, fontManifest: VectorFontManifestItem[] = []): Promise<RenderResult> {
+  async renderSingle(
+    template: DocumentTemplate,
+    options: RenderOptions,
+    fontManifest: VectorFontManifestItem[] = [],
+    cacheContext?: VectorPdfCacheContext,
+  ): Promise<RenderResult> {
     const format = options.format || 'pdf';
     const quality = options.quality || 'high';
     const side = options.side || 'both';
@@ -236,7 +242,7 @@ export class RenderEngine {
         pages.push({ layers: template.backLayers, rowData, assetMap });
       }
       if (!pages.length) throw new Error('No renderable side found');
-      const blob = await renderVectorPdf(template, pages, scale, fontManifest);
+      const blob = await renderVectorPdf(template, pages, scale, fontManifest, cacheContext);
       return { blob, mimeType: 'application/pdf', sizeKB: Math.round(blob.size / 1024), pages: pages.length };
     }
     

@@ -12,6 +12,23 @@ export declare interface BaseRenderInput {
     data?: Record<string, unknown>;
 }
 
+/**
+ * Bounded LRU cache and key-digest utilities for Vector PDF export resources.
+ *
+ * Enforces both entry-count and byte-size limits so static assets stay warm
+ * across records while unique personalized photos or dynamic shadows never grow
+ * memory unboundedly.
+ */
+declare interface BoundedCacheStats {
+    entries: number;
+    totalBytes: number;
+    maxEntries: number;
+    maxBytes: number;
+    hits: number;
+    misses: number;
+    evictions: number;
+}
+
 export declare type BrowserModeInput<Options, T extends {
     templateId: string;
 }> = Options extends BrowserSDKTemplateOptions ? Omit<T, 'templateId'> & {
@@ -23,13 +40,16 @@ export declare class BrowserSDK<Options extends BrowserSDKOptions | BrowserSDKTe
     private apiClient?;
     private templateCache;
     private fontLoader;
+    private vectorCache;
     private directTemplate?;
+    private destroyed;
     constructor(options: Options);
     private fetchTemplateData;
     private getTemplateFromResponse;
     render(options: BrowserModeInput<Options, RenderOptions>): Promise<RenderResult>;
     renderBulk(options: BrowserModeInput<Options, BulkRenderOptions>): Promise<BulkRenderResult>;
     preview(options: BrowserModeInput<Options, PreviewOptions>): Promise<HTMLCanvasElement>;
+    /* Excluded from this release type: getCacheStats */
     destroy(): void;
 }
 
@@ -160,6 +180,15 @@ export declare interface EditorState {
     zoom: number;
 }
 
+declare interface FontCacheStats {
+    rawBytes: BoundedCacheStats;
+    preparedStaticFonts: BoundedCacheStats;
+    webFontUrls: BoundedCacheStats;
+    cssFontLoads: BoundedCacheStats;
+    downloads: number;
+    preparations: number;
+}
+
 export declare class HundredPrints<Options extends HundredPrintsOptions | HundredPrintsTemplateOptions = HundredPrintsOptions> {
     private readonly controller;
     constructor(options: Options);
@@ -171,6 +200,9 @@ export declare class HundredPrints<Options extends HundredPrintsOptions | Hundre
     vectorPdf(input: ModeInput<Options, PdfRenderInput>): Promise<PdfRenderResult>;
     renderTo(target: string | HTMLImageElement, input: ModeInput<Options, ImageRenderRequest>): Promise<ImageRenderResult>;
     download(input: ModeInput<Options, DownloadInput>): Promise<void>;
+    /** Releases instance-owned caches (fonts, images, shadow rasters, templates). Safe to call repeatedly. */
+    destroy(): void;
+    /* Excluded from this release type: getCacheStats */
     private resolveImageTarget;
 }
 
@@ -404,6 +436,11 @@ declare interface SdkRenderResponse {
     sample_data?: any;
 }
 
+declare interface ShadowCacheStats {
+    shadowCache: BoundedCacheStats;
+    imageCache: BoundedCacheStats;
+}
+
 export declare interface SmartLogicConfig {
     rules: LogicRule[];
     fallback?: string;
@@ -433,5 +470,12 @@ export declare interface TableData {
 }
 
 export declare type TemplateRenderPayload = SdkRenderResponse;
+
+declare interface VectorPdfCacheStats {
+    fonts: FontCacheStats;
+    shadows: ShadowCacheStats;
+    imageBuffers: BoundedCacheStats;
+    curvedShadowMasks: BoundedCacheStats;
+}
 
 export { }

@@ -28,13 +28,20 @@ import { DocumentTemplate, Layer } from '../types';
 import { evaluateSmartLogic, evaluateLayerOverrides } from '../render/logic-evaluator';
 import { resolveContent } from '../render/variable-resolver';
 import { fitBrowserTextSize, isDynamicTextLayer } from '../render/smart-text-sizing';
-import { fetchFontBuffer, clearFontCache, type VectorFontManifestItem } from './vector-fonts';
+import { fetchFontBuffer, type FontCacheStore, type VectorFontManifestItem } from './vector-fonts';
+import { cacheKeyDigest, type BoundedLruCache } from './bounded-cache';
+import { VectorPdfCacheContext } from './vector-cache';
 import {
+  MAX_SHADOW_PIXELS,
   ShadowSilhouette,
-  clearShadowCache,
+  ShadowSpec,
+  type ShadowCacheStore,
+  computeShadowSampleRate,
   getLayerShadow,
   konvaFontShorthand,
   loadShadowImage,
+  peekShadowCache,
+  releaseShadowCanvas,
   renderShadowRaster,
 } from './vector-shadow';
 
@@ -56,8 +63,6 @@ function pdfPageSize(canvasW: number, canvasH: number): [number, number] {
 }
 
 const ZERO_MARGINS = { top: 0, bottom: 0, left: 0, right: 0 } as const;
-
-const imageBufferCache = new Map<string, ArrayBuffer | string>();
 
 type Rect = { x: number; y: number; width: number; height: number };
 
@@ -276,13 +281,14 @@ function drawLayerShadow(
   doc: PDFKit.PDFDocument,
   layer: Layer,
   silhouette: ShadowSilhouette,
+  shadowCache: ShadowCacheStore,
   fallback?: ShadowSilhouette,
 ): void {
   try {
     const spec = getLayerShadow(layer);
     if (!spec) return;
-    const raster = renderShadowRaster(silhouette, spec)
-      || (fallback ? renderShadowRaster(fallback, spec) : null);
+    const raster = renderShadowRaster(silhouette, spec, shadowCache)
+      || (fallback ? renderShadowRaster(fallback, spec, shadowCache) : null);
     if (!raster) return;
     // save/restore so nothing about the image call can leak into the fill
     // colour, line width or clip that the caller has already set up.
@@ -304,18 +310,24 @@ function drawLayerShadow(
  * the true outline. The editor filters the whole content wrapper, including
  * its border, so the artwork and border must form one silhouette.
  */
+type ShadowImageSource = string | { key: string; renderCanvas: () => Promise<HTMLCanvasElement | null> };
+
 async function drawImageLayerShadow(
   doc: PDFKit.PDFDocument,
   layer: Layer,
-  src: string,
+  src: ShadowImageSource,
   x: number,
   y: number,
   width: number,
   height: number,
   fit: 'stretch' | 'cover' = 'stretch',
+  shadowCache?: ShadowCacheStore,
 ): Promise<void> {
+  if (!shadowCache) return;
+  let transientCanvas: HTMLCanvasElement | null = null;
   try {
-    if (!getLayerShadow(layer)) return;
+    const spec = getLayerShadow(layer);
+    if (!spec) return;
     const outer = getLayerBox(layer);
     const radius = layer.type === 'frame' ? 9999 : (layer.borderRadius || 0);
     const borderWidth = layer.borderWidth || 0;
@@ -323,24 +335,57 @@ async function drawImageLayerShadow(
       && ['image', 'background', 'frame', 'qr', 'barcode', 'verification_id', 'shape', 'text'].includes(layer.type);
     const clipsWrapper = ['image', 'background', 'frame', 'qr', 'barcode', 'verification_id', 'text', 'textsvg'].includes(layer.type);
     const clipsImage = ['image', 'background', 'frame', 'qr', 'barcode', 'verification_id'].includes(layer.type);
+
+    const rawImageKey = typeof src === 'string' ? src : src.key;
+    const imageKey = cacheKeyDigest(rawImageKey);
+    const imageClipRadius = clipsImage ? (radius >= 9999 ? 9999 : Math.max(0, radius - borderWidth)) : null;
+    const borderParts: ShadowSilhouette[] = hasBorder
+      ? [{ kind: 'border', x: outer.x, y: outer.y, width: outer.width, height: outer.height, radius, borderWidth, color: layer.borderColor || '#000000' }]
+      : [];
+    const clip = clipsWrapper ? { ...outer, radius } : undefined;
+
+    // Check the rendered-shadow cache before allocating or rasterizing an SVG silhouette canvas.
+    const cacheProbe: ShadowSilhouette = {
+      kind: 'group',
+      parts: [
+        { kind: 'image', key: imageKey, image: undefined as unknown as CanvasImageSource, x, y, width, height, fit, clipRadius: imageClipRadius },
+        ...borderParts,
+      ],
+      clip,
+    };
+    const cached = peekShadowCache(cacheProbe, spec, shadowCache);
+    if (cached.hit) {
+      if (cached.raster) {
+        doc.save();
+        doc.image(cached.raster.dataUrl, cached.raster.x, cached.raster.y, {
+          width: cached.raster.width,
+          height: cached.raster.height,
+        });
+        doc.restore();
+      }
+      return;
+    }
+
     const parts: ShadowSilhouette[] = [];
-    const image = await loadShadowImage(src);
+    const image = typeof src === 'string'
+      ? await loadShadowImage(src, shadowCache)
+      : (transientCanvas = await src.renderCanvas());
     if (image) {
       parts.push({
-        kind: 'image', key: src, image, x, y, width, height, fit,
-        clipRadius: clipsImage ? (radius >= 9999 ? 9999 : Math.max(0, radius - borderWidth)) : null,
+        kind: 'image', key: imageKey, image, x, y, width, height, fit,
+        clipRadius: imageClipRadius,
       });
     }
-    if (hasBorder) {
-      parts.push({ kind: 'border', x: outer.x, y: outer.y, width: outer.width, height: outer.height, radius, borderWidth, color: layer.borderColor || '#000000' });
-    }
+    parts.push(...borderParts);
     if (parts.length === 0) return;
     drawLayerShadow(doc, layer, {
       kind: 'group', parts,
-      clip: clipsWrapper ? { ...outer, radius } : undefined,
-    });
+      clip,
+    }, shadowCache);
   } catch (err) {
     console.warn(`[VectorPDF] Image shadow skipped for layer ${layer.id}:`, err);
+  } finally {
+    releaseShadowCanvas(transientCanvas);
   }
 }
 
@@ -438,22 +483,26 @@ function clipToBox(
 }
 
 // ── Helper: fetch image as buffer for PDFKit embedding ──
-async function fetchImageBuffer(src: string): Promise<ArrayBuffer | string | null> {
+async function fetchImageBuffer(
+  src: string,
+  imageBuffers: BoundedLruCache<ArrayBuffer>,
+): Promise<ArrayBuffer | string | null> {
   if (!src) return null;
 
   // Data URLs (if not SVG) can be passed directly to PDFKit
   if (src.startsWith('data:') && !src.startsWith('data:image/svg')) return src;
 
-  if (imageBufferCache.has(src)) {
-    const cached = imageBufferCache.get(src)!;
-    return typeof cached === 'string' ? cached : cached.slice(0);
+  const cacheKey = cacheKeyDigest(src);
+  const cached = imageBuffers.get(cacheKey);
+  if (cached) {
+    return cached.slice(0);
   }
 
   try {
     const response = await fetch(src, { mode: 'cors' });
     if (!response.ok) return null;
     const buffer = await response.arrayBuffer();
-    imageBufferCache.set(src, buffer);
+    imageBuffers.set(cacheKey, buffer, buffer.byteLength);
     return buffer.slice(0);
   } catch {
     return null;
@@ -472,43 +521,62 @@ async function generateQRDataUrl(text: string, fgColor: string, bgColor: string)
 // ── Helper: Generate Barcode as data URL ──
 function generateBarcodeDataUrl(text: string, fgColor: string, bgColor: string): string {
   const canvas = document.createElement('canvas');
-  JsBarcode(canvas, text, {
-    format: 'CODE128',
-    lineColor: fgColor,
-    background: bgColor === 'transparent' ? 'rgba(0,0,0,0)' : bgColor,
-    displayValue: true,
-    margin: 10,
-    width: 3,
-    height: 100,
-  });
-  return canvas.toDataURL('image/png');
+  try {
+    JsBarcode(canvas, text, {
+      format: 'CODE128',
+      lineColor: fgColor,
+      background: bgColor === 'transparent' ? 'rgba(0,0,0,0)' : bgColor,
+      displayValue: true,
+      margin: 10,
+      width: 3,
+      height: 100,
+    });
+    return canvas.toDataURL('image/png');
+  } finally {
+    releaseShadowCanvas(canvas);
+  }
 }
 
-// ── Helper: Rasterize SVG string to PNG data URL via Canvg ──
-async function rasterizeSvgToDataUrl(
+// ── Helper: Rasterize SVG string directly to an appropriately scaled shadow canvas via Canvg ──
+async function rasterizeSvgToShadowCanvas(
   svgString: string,
-  width: number,
-  height: number,
-  scale: number = 4,
-): Promise<string | null> {
+  drawWidth: number,
+  drawHeight: number,
+  spec: ShadowSpec,
+  targetBoundsWidth: number = drawWidth,
+  targetBoundsHeight: number = drawHeight,
+): Promise<HTMLCanvasElement | null> {
+  let canvas: HTMLCanvasElement | null = null;
   try {
-    const { Canvg } = await import('canvg');
-    const canvas = document.createElement('canvas');
-    canvas.width = width * scale;
-    canvas.height = height * scale;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return null;
+    let scale = computeShadowSampleRate(targetBoundsWidth, targetBoundsHeight, spec);
+    while (scale > 1 && drawWidth * scale * drawHeight * scale > MAX_SHADOW_PIXELS) {
+      scale -= 1;
+    }
+    const pxW = Math.max(1, Math.round(drawWidth * scale));
+    const pxH = Math.max(1, Math.round(drawHeight * scale));
+    if (pxW * pxH > MAX_SHADOW_PIXELS) return null;
 
-    ctx.scale(scale, scale);
+    const { Canvg } = await import('canvg');
+    canvas = document.createElement('canvas');
+    canvas.width = pxW;
+    canvas.height = pxH;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      releaseShadowCanvas(canvas);
+      return null;
+    }
+
+    ctx.scale(pxW / Math.max(1, drawWidth), pxH / Math.max(1, drawHeight));
     const v = await Canvg.fromString(ctx, svgString, {
       ignoreMouse: true,
       ignoreAnimation: true,
       ignoreDimensions: true,
     });
     await v.render();
-    return canvas.toDataURL('image/png');
+    return canvas;
   } catch (err) {
-    console.warn('[VectorPDF] SVG rasterization failed:', err);
+    releaseShadowCanvas(canvas);
+    console.warn('[VectorPDF] SVG shadow rasterization failed:', err);
     return null;
   }
 }
@@ -608,10 +676,12 @@ class FontManager {
   private warnedFallbacks = new Set<string>();
   private doc: PDFKit.PDFDocument;
   private manifest: VectorFontManifestItem[];
+  private fontCache: FontCacheStore;
 
-  constructor(doc: PDFKit.PDFDocument, manifest: VectorFontManifestItem[] = []) {
+  constructor(doc: PDFKit.PDFDocument, manifest: VectorFontManifestItem[] = [], fontCache: FontCacheStore) {
     this.doc = doc;
     this.manifest = manifest;
+    this.fontCache = fontCache;
   }
 
   /**
@@ -662,6 +732,7 @@ class FontManager {
         || familyFonts.find(item => item.url);
       const result = await fetchFontBuffer(normalizedFamily, normalizedWeight, fontStyle, fontUrl || manifestFont?.url, {
         instanceVariableFonts: true,
+        fontCache: this.fontCache,
       });
       if (result && result.buffer) {
         const fontData = result.buffer instanceof ArrayBuffer ? new Uint8Array(result.buffer.slice(0)) : result.buffer;
@@ -764,9 +835,6 @@ interface TextLayout {
   descent: number;
 }
 
-/** Faces already handed to the browser's font loader, keyed by CSS shorthand. */
-const cssFontLoads = new Map<string, Promise<void>>();
-
 /**
  * Waits for the webfont to be usable by the measuring canvas.
  *
@@ -778,6 +846,7 @@ async function ensureCssFontLoaded(
   fontWeight: string | number | null | undefined,
   fontStyle: string | null | undefined,
   sample: string,
+  cssFontLoads: BoundedLruCache<Promise<void>>,
 ): Promise<void> {
   const fonts: any = typeof document !== 'undefined' ? (document as any).fonts : null;
   if (!fonts || typeof fonts.load !== 'function') return;
@@ -792,7 +861,7 @@ async function ensureCssFontLoaded(
     pending = Promise.resolve(fonts.load(spec, sample || 'Ag'))
       .then(() => undefined)
       .catch(() => undefined);
-    cssFontLoads.set(spec, pending);
+    cssFontLoads.set(spec, pending, 128);
   }
   await pending;
 }
@@ -908,6 +977,7 @@ async function renderTextToPdf(
   doc: PDFKit.PDFDocument,
   layer: Layer,
   fontManager: FontManager,
+  caches: VectorPdfCacheContext,
 ): Promise<void> {
   const box = getLayerBox(layer);
   const w = box.width || 200;
@@ -927,7 +997,7 @@ async function renderTextToPdf(
   const isItalic = layer.fontStyle === 'italic';
 
   // Measure with the real webfont, not a system fallback.
-  await ensureCssFontLoaded(fontFamilyCss, rawWeight, layer.fontStyle, text);
+  await ensureCssFontLoaded(fontFamilyCss, rawWeight, layer.fontStyle, text, caches.fonts.cssFontLoads);
   const fittedSize = fitBrowserTextSize(layer, text, w, h);
 
   // PDFKit cannot embed the browser's color emoji fallback. Keep the complete
@@ -955,7 +1025,7 @@ async function renderTextToPdf(
       try {
         doc.opacity(layer.opacity ?? 1);
         withLayerTransform(doc, layer, box);
-        await drawImageLayerShadow(doc, layer, raster, innerX, textY, innerW, node.height());
+        await drawImageLayerShadow(doc, layer, raster, innerX, textY, innerW, node.height(), 'stretch', caches.shadows);
         doc.save();
         try {
           clipToBox(doc, box.x, box.y, w, h, layer.borderRadius || 0);
@@ -1126,7 +1196,7 @@ async function renderTextToPdf(
       }
     }
 
-    drawLayerShadow(doc, layer, { kind: 'group', parts: shadowParts, clip: shadowClip });
+    drawLayerShadow(doc, layer, { kind: 'group', parts: shadowParts, clip: shadowClip }, caches.shadows);
 
     if (font.syntheticBold) {
       // No bold face exists for this family, so emulate the browser's fake
@@ -1189,8 +1259,8 @@ async function renderTextToPdf(
 async function renderShapeToPdf(
   doc: PDFKit.PDFDocument,
   layer: Layer,
-  exportScale: number,
   fontManager: FontManager,
+  caches: VectorPdfCacheContext,
 ): Promise<void> {
   const box = getLayerBox(layer);
   const w = box.width;
@@ -1258,9 +1328,22 @@ async function renderShapeToPdf(
     // pixels; the visible SVG artwork remains native PDF paths.
     const imgX = box.x + w / 2 - innerW / 2;
     const imgY = box.y + h / 2 - innerH / 2;
-    if (getLayerShadow(layer)) {
-      const shadowSource = await rasterizeSvgToDataUrl(processedSvg, w, h, exportScale);
-      if (shadowSource) await drawImageLayerShadow(doc, layer, shadowSource, imgX, imgY, innerW, innerH);
+    const shadowSpec = getLayerShadow(layer);
+    if (shadowSpec) {
+      await drawImageLayerShadow(
+        doc,
+        layer,
+        {
+          key: processedSvg,
+          renderCanvas: () => rasterizeSvgToShadowCanvas(processedSvg, innerW, innerH, shadowSpec),
+        },
+        imgX,
+        imgY,
+        innerW,
+        innerH,
+        'stretch',
+        caches.shadows,
+      );
     }
     await drawSvgVector(doc, processedSvg, imgX, imgY, innerW, innerH, fontManager, layer, 'none');
   } else {
@@ -1279,7 +1362,7 @@ async function renderShapeToPdf(
       });
     }
     if (shapeParts.length > 0) {
-      drawLayerShadow(doc, layer, { kind: 'group', parts: shapeParts });
+      drawLayerShadow(doc, layer, { kind: 'group', parts: shapeParts }, caches.shadows);
     }
 
     const fill = applyPdfFill(doc, layer, x, y, innerW, innerH);
@@ -1300,7 +1383,7 @@ async function renderShapeToPdf(
 /**
  * Renders a line layer as a native PDF line.
  */
-function renderLineToPdf(doc: PDFKit.PDFDocument, layer: Layer): void {
+function renderLineToPdf(doc: PDFKit.PDFDocument, layer: Layer, caches: VectorPdfCacheContext): void {
   const w = layer.width || 200;
   const h = layer.borderWidth || 2;
   const color = layer.color || '#000000';
@@ -1339,14 +1422,14 @@ function renderLineToPdf(doc: PDFKit.PDFDocument, layer: Layer): void {
         radius: 0,
       });
     }
-    if (parts.length) drawLayerShadow(doc, layer, { kind: 'group', parts });
+    if (parts.length) drawLayerShadow(doc, layer, { kind: 'group', parts }, caches.shadows);
   } else {
     // The DOM draws a solid line as a `borderRadius: 999` pill at the TOP of
     // the layer box (height = thickness), which is where a stroke of width `h`
     // centred on `y + h/2` lands too. The rounded ends only pull the corners
     // inward, so the pill's extent is the rect's — hence a rounded rect here
     // and butt caps on the stroke, not round ones, which would overhang.
-    drawLayerShadow(doc, layer, { kind: 'rect', x: layer.x, y: layer.y, width: w, height: h, radius: h / 2 });
+    drawLayerShadow(doc, layer, { kind: 'rect', x: layer.x, y: layer.y, width: w, height: h, radius: h / 2 }, caches.shadows);
   }
 
   if (isDashed) {
@@ -1374,6 +1457,7 @@ async function renderImageToPdf(
   layer: Layer,
   assetMap: Record<string, any>,
   fontManager: FontManager,
+  caches: VectorPdfCacheContext,
 ): Promise<void> {
   const box = getLayerBox(layer);
   const w = box.width;
@@ -1418,8 +1502,12 @@ async function renderImageToPdf(
           svgText = decodeURIComponent(base64Data);
         }
       } else {
-        const res = await fetch(src, { mode: 'cors' });
-        if (res.ok) svgText = await res.text();
+        const buf = await fetchImageBuffer(src, caches.imageBuffers);
+        if (buf instanceof ArrayBuffer) {
+          svgText = new TextDecoder().decode(buf);
+        } else if (typeof buf === 'string') {
+          svgText = buf;
+        }
       }
       if (!svgText) throw new Error(`SVG image ${src} could not be loaded.`);
       // Keep the SVG's intrinsic aspect ratio before applying the same
@@ -1430,9 +1518,22 @@ async function renderImageToPdf(
         const aspect = sourceW / sourceH;
         const rasterW = Math.max(w, h * aspect);
         const rasterH = rasterW / aspect;
-        if (getLayerShadow(layer)) {
-          const shadowSource = await rasterizeSvgToDataUrl(svgText, rasterW, rasterH, 4);
-          if (shadowSource) await drawImageLayerShadow(doc, layer, shadowSource, innerX, innerY, innerW, innerH, 'cover');
+        const shadowSpec = getLayerShadow(layer);
+        if (shadowSpec) {
+          await drawImageLayerShadow(
+            doc,
+            layer,
+            {
+              key: svgText,
+              renderCanvas: () => rasterizeSvgToShadowCanvas(svgText, rasterW, rasterH, shadowSpec, innerW, innerH),
+            },
+            innerX,
+            innerY,
+            innerW,
+            innerH,
+            'cover',
+            caches.shadows,
+          );
         }
         const drawW = Math.max(innerW, innerH * aspect);
         const drawH = drawW / aspect;
@@ -1451,7 +1552,7 @@ async function renderImageToPdf(
     }
   } else {
     // Normal JPEG/PNG image handling
-    const imgData = await fetchImageBuffer(src);
+    const imgData = await fetchImageBuffer(src, caches.imageBuffers);
     if (imgData) {
       try {
         // The editor uses object-fit: cover for image, background, and frame.
@@ -1460,7 +1561,7 @@ async function renderImageToPdf(
         // transparent logo casts a logo-shaped halo, not a box.
         await drawImageLayerShadow(
           doc, layer, src, innerX, innerY, innerW, innerH,
-          'cover',
+          'cover', caches.shadows,
         );
         if (layer.type === 'image' || layer.type === 'background' || layer.type === 'frame') {
           // Always clip the image bounds to prevent cover overflow
@@ -1506,6 +1607,7 @@ async function renderImageToPdf(
 async function renderQrBarcodeToPdf(
   doc: PDFKit.PDFDocument,
   layer: Layer,
+  caches: VectorPdfCacheContext,
 ): Promise<void> {
   const text = layer.content || (layer.type === 'barcode' ? '123456789' : 'https://example.com');
   const fgColor = layer.color || '#000000';
@@ -1539,7 +1641,7 @@ async function renderQrBarcodeToPdf(
   // its own modules, not a soft rectangle — so the silhouette reads the
   // generated bitmap's alpha. The code itself is still embedded at full
   // resolution below; only the halo behind it comes from the raster.
-  await drawImageLayerShadow(doc, layer, dataUrl, innerX, innerY, innerW, innerH);
+  await drawImageLayerShadow(doc, layer, dataUrl, innerX, innerY, innerW, innerH, 'stretch', caches.shadows);
 
   try {
     doc.save();
@@ -1559,8 +1661,6 @@ async function renderQrBarcodeToPdf(
   doc.restore();
 }
 
-const curvedShadowMaskCache = new Map<string, Promise<HTMLCanvasElement>>();
-
 /** Rasterize only the curved text shadow mask on the main thread. */
 function rasterizeVectorTextForShadow(
   svg: string,
@@ -1568,20 +1668,25 @@ function rasterizeVectorTextForShadow(
   height: number,
   pad: number,
   layer: Layer,
+  spec: ShadowSpec,
+  caches: VectorPdfCacheContext,
 ): Promise<HTMLCanvasElement> {
-  const key = `${svg}:${layer.fontUrl || ''}:${pad}`;
-  const cached = curvedShadowMaskCache.get(key);
+  const outerW = width + pad * 2;
+  const outerH = height + pad * 2;
+  const scale = computeShadowSampleRate(outerW, outerH, spec);
+  const key = cacheKeyDigest(`${svg}:${layer.fontUrl || ''}:${pad}:${scale}`);
+  const cached = caches.curvedShadowMasks.get(key);
   if (cached) return cached;
 
   const render = (async () => {
-    const outerW = width + pad * 2;
-    const outerH = height + pad * 2;
-    const scale = 3;
     const canvas = document.createElement('canvas');
     canvas.width = Math.ceil(outerW * scale);
     canvas.height = Math.ceil(outerH * scale);
     const context = canvas.getContext('2d');
-    if (!context) throw new Error('Could not create curved text shadow canvas');
+    if (!context) {
+      releaseShadowCanvas(canvas);
+      throw new Error('Could not create curved text shadow canvas');
+    }
     context.scale(scale, scale);
     context.translate(pad, pad);
     const { Canvg } = await import('canvg');
@@ -1594,9 +1699,9 @@ function rasterizeVectorTextForShadow(
     return canvas;
   })();
 
-  if (curvedShadowMaskCache.size >= 8) curvedShadowMaskCache.clear();
-  curvedShadowMaskCache.set(key, render);
-  void render.catch(() => curvedShadowMaskCache.delete(key));
+  const estimatedBytes = Math.ceil(outerW * scale) * Math.ceil(outerH * scale) * 4;
+  caches.curvedShadowMasks.set(key, render, estimatedBytes);
+  void render.catch(() => caches.curvedShadowMasks.delete(key));
   return render;
 }
 
@@ -1605,6 +1710,7 @@ async function renderTextSvgToPdf(
   doc: PDFKit.PDFDocument,
   layer: Layer,
   fontManager: FontManager,
+  caches: VectorPdfCacheContext,
 ): Promise<void> {
   const w = layer.width || 200;
   const h = layer.height || 40;
@@ -1618,9 +1724,7 @@ async function renderTextSvgToPdf(
 
   // Wait for font to load
   const fontFamily = layer.fontFamily || 'Inter';
-  try {
-    await document.fonts.load(`${layer.fontSize || 24}px "${fontFamily}"`, layer.content || 'Ag');
-  } catch { /* font load timeout — proceed anyway */ }
+  await ensureCssFontLoaded(fontFamily, layer.fontWeight, layer.fontStyle, layer.content || 'Ag', caches.fonts.cssFontLoads);
 
   const svgString = generateTextSvgString(layer, layer.content || '', innerW, innerH);
 
@@ -1645,14 +1749,39 @@ async function renderTextSvgToPdf(
     const shadow = getLayerShadow(layer);
     if (shadow) {
       const pad = Math.ceil(Math.max(layer.fontSize || 24, shadow.blur * 2) + 2);
+      const outerW = innerW + pad * 2;
+      const outerH = innerH + pad * 2;
+      const sampleRate = computeShadowSampleRate(outerW, outerH, shadow);
+      const key = cacheKeyDigest(`${svgString}:${layer.fontUrl || ''}:${pad}:${sampleRate}`);
       try {
-        const shadowImage = await rasterizeVectorTextForShadow(svgString, innerW, innerH, pad, layer);
-        drawLayerShadow(doc, layer, {
-          kind: 'image', key: `${svgString}:${layer.fontUrl || ''}:${pad}`, image: shadowImage,
-          x: imgX - pad, y: imgY - pad,
-          width: innerW + pad * 2, height: innerH + pad * 2,
-          fit: 'stretch', clipRadius: null,
-        });
+        const silhouetteTemplate: ShadowSilhouette = {
+          kind: 'image',
+          key,
+          image: undefined as unknown as CanvasImageSource,
+          x: imgX - pad,
+          y: imgY - pad,
+          width: outerW,
+          height: outerH,
+          fit: 'stretch',
+          clipRadius: null,
+        };
+        const cached = peekShadowCache(silhouetteTemplate, shadow, caches.shadows);
+        if (cached.hit) {
+          if (cached.raster) {
+            doc.save();
+            doc.image(cached.raster.dataUrl, cached.raster.x, cached.raster.y, {
+              width: cached.raster.width,
+              height: cached.raster.height,
+            });
+            doc.restore();
+          }
+        } else {
+          const shadowImage = await rasterizeVectorTextForShadow(svgString, innerW, innerH, pad, layer, shadow, caches);
+          drawLayerShadow(doc, layer, {
+            ...silhouetteTemplate,
+            image: shadowImage,
+          }, caches.shadows);
+        }
       } catch (err) {
         console.warn(`[VectorPDF] Curved text shadow skipped for layer ${layer.id}:`, err);
       }
@@ -1672,8 +1801,8 @@ async function renderTextSvgToPdf(
 async function renderTableSvgToPdf(
   doc: PDFKit.PDFDocument,
   layer: Layer,
-  exportScale: number,
   fontManager: FontManager,
+  caches: VectorPdfCacheContext,
 ): Promise<void> {
   const w = layer.width || 400;
   const h = layer.height || 200;
@@ -1709,7 +1838,7 @@ async function renderTableSvgToPdf(
     }
     await Promise.allSettled(
       [...fontFamilies].map(f =>
-        document.fonts.load(`16px "${f}"`, 'Ag').catch(() => {})
+        ensureCssFontLoaded(f, 400, 'normal', 'Ag', caches.fonts.cssFontLoads)
       )
     );
   }
@@ -1733,9 +1862,22 @@ async function renderTableSvgToPdf(
     const imgY = centerY - h / 2;
     // A table's cells and rules leave large transparent gaps; the alpha
     // silhouette keeps the halo out of them.
-    if (getLayerShadow(layer)) {
-      const shadowSource = await rasterizeSvgToDataUrl(svgString, w, h, exportScale);
-      if (shadowSource) await drawImageLayerShadow(doc, layer, shadowSource, imgX, imgY, w, h);
+    const shadowSpec = getLayerShadow(layer);
+    if (shadowSpec) {
+      await drawImageLayerShadow(
+        doc,
+        layer,
+        {
+          key: svgString,
+          renderCanvas: () => rasterizeSvgToShadowCanvas(svgString, w, h, shadowSpec),
+        },
+        imgX,
+        imgY,
+        w,
+        h,
+        'stretch',
+        caches.shadows,
+      );
     }
     await drawSvgVector(doc, svgString, imgX, imgY, w, h, fontManager, layer);
   } catch (err) {
@@ -1752,8 +1894,8 @@ async function renderTableSvgToPdf(
 async function renderChartSvgToPdf(
   doc: PDFKit.PDFDocument,
   layer: Layer,
-  exportScale: number,
   fontManager: FontManager,
+  caches: VectorPdfCacheContext,
 ): Promise<void> {
   const w = layer.width || 300;
   const h = layer.height || 250;
@@ -1767,7 +1909,7 @@ async function renderChartSvgToPdf(
   // Pre-load chart font
   if (layer.chartData?.fontFamily) {
     const primary = layer.chartData.fontFamily.split(',')[0].trim().replace(/['"]/g, '');
-    await document.fonts.load(`${layer.chartData.fontSize || 11}px "${primary}"`, 'Ag').catch(() => {});
+    await ensureCssFontLoaded(primary, 400, 'normal', 'Ag', caches.fonts.cssFontLoads);
   }
 
   doc.save();
@@ -1789,9 +1931,22 @@ async function renderChartSvgToPdf(
     const imgY = centerY - h / 2;
     // Bars, lines and labels each get their own halo, exactly as the DOM
     // editor's drop-shadow filter does.
-    if (getLayerShadow(layer)) {
-      const shadowSource = await rasterizeSvgToDataUrl(svgString, w, h, exportScale);
-      if (shadowSource) await drawImageLayerShadow(doc, layer, shadowSource, imgX, imgY, w, h);
+    const shadowSpec = getLayerShadow(layer);
+    if (shadowSpec) {
+      await drawImageLayerShadow(
+        doc,
+        layer,
+        {
+          key: svgString,
+          renderCanvas: () => rasterizeSvgToShadowCanvas(svgString, w, h, shadowSpec),
+        },
+        imgX,
+        imgY,
+        w,
+        h,
+        'stretch',
+        caches.shadows,
+      );
     }
     await drawSvgVector(doc, svgString, imgX, imgY, w, h, fontManager, layer);
   } catch (err) {
@@ -1838,6 +1993,7 @@ async function renderSingleRecordToVectorPdf(
   fontManager: FontManager,
   exportScale: number,
   includeCropMarks: boolean,
+  caches: VectorPdfCacheContext,
 ): Promise<void> {
   const canvasW = template.dimensions?.width || 856;
   const canvasH = template.dimensions?.height || 540;
@@ -1954,37 +2110,37 @@ async function renderSingleRecordToVectorPdf(
       // consumed across the whole app and this file must not be the place that
       // risks breaking the raster exports.
       if ((resolvedLayer.type as string) === 'verification_id') {
-        await renderQrBarcodeToPdf(doc, resolvedLayer);
+        await renderQrBarcodeToPdf(doc, resolvedLayer, caches);
         return;
       }
 
       switch (resolvedLayer.type) {
         case 'shape':
-          await renderShapeToPdf(doc, resolvedLayer, exportScale, fontManager);
+          await renderShapeToPdf(doc, resolvedLayer, fontManager, caches);
           break;
         case 'line':
-          renderLineToPdf(doc, resolvedLayer);
+          renderLineToPdf(doc, resolvedLayer, caches);
           break;
         case 'textsvg':
-          await renderTextSvgToPdf(doc, resolvedLayer, fontManager);
+          await renderTextSvgToPdf(doc, resolvedLayer, fontManager, caches);
           break;
         case 'table-svg':
-          await renderTableSvgToPdf(doc, resolvedLayer, exportScale, fontManager);
+          await renderTableSvgToPdf(doc, resolvedLayer, fontManager, caches);
           break;
         case 'chart-svg':
-          await renderChartSvgToPdf(doc, resolvedLayer, exportScale, fontManager);
+          await renderChartSvgToPdf(doc, resolvedLayer, fontManager, caches);
           break;
         case 'image':
         case 'background':
         case 'frame':
-          await renderImageToPdf(doc, resolvedLayer, assetMap, fontManager);
+          await renderImageToPdf(doc, resolvedLayer, assetMap, fontManager, caches);
           break;
         case 'qr':
         case 'barcode':
-          await renderQrBarcodeToPdf(doc, resolvedLayer);
+          await renderQrBarcodeToPdf(doc, resolvedLayer, caches);
           break;
         case 'text':
-          await renderTextToPdf(doc, resolvedLayer, fontManager);
+          await renderTextToPdf(doc, resolvedLayer, fontManager, caches);
           break;
       }
     } catch (err) {
@@ -2037,26 +2193,31 @@ export async function renderVectorPdf(
   pages: Array<{ layers: Layer[]; rowData: Record<string, any>; assetMap: Record<string, any> }>,
   scale: number,
   fontManifest: VectorFontManifestItem[] = [],
+  cacheContext?: VectorPdfCacheContext,
 ): Promise<Blob> {
+  const ownsCache = !cacheContext;
+  const caches = cacheContext ?? new VectorPdfCacheContext();
   const width = template.dimensions?.width || 856;
   const height = template.dimensions?.height || 540;
   const instance = createPdfDocument({
     size: pdfPageSize(width, height), margins: { ...ZERO_MARGINS },
     autoFirstPage: false, bufferPages: true,
   });
-  const fontManager = new FontManager(instance.doc, fontManifest);
+  const fontManager = new FontManager(instance.doc, fontManifest, caches.fonts);
   try {
     for (const page of pages) {
       instance.doc.addPage({ size: pdfPageSize(width, height), margins: { ...ZERO_MARGINS } });
       await renderSingleRecordToVectorPdf(
-        instance.doc, template, page.layers, page.rowData, page.assetMap, fontManager, scale, !!template.showCropMarks,
+        instance.doc, template, page.layers, page.rowData, page.assetMap, fontManager, scale, !!template.showCropMarks, caches,
       );
     }
     return await instance.getBlob();
   } finally {
+    // Always release document-specific PDFKit font registrations and subsets.
     fontManager.reset();
-    clearFontCache();
-    clearShadowCache();
-    curvedShadowMaskCache.clear();
+    // Only release reusable caches when the caller did not supply an SDK-session store.
+    if (ownsCache) {
+      caches.clear();
+    }
   }
 }

@@ -1,4 +1,5 @@
 import { RenderController, validateOutput } from '../runtime/render-controller';
+import type { VectorPdfCacheStats } from '../export/vector-cache';
 import { HundredPrintsError } from './errors';
 import type {
   DownloadInput,
@@ -101,6 +102,16 @@ export class HundredPrints<Options extends HundredPrintsOptions | HundredPrintsT
       // browser has consumed the synthetic anchor click.
       setTimeout(() => result.revoke(), 0);
     }
+  }
+
+  /** Releases instance-owned caches (fonts, images, shadow rasters, templates). Safe to call repeatedly. */
+  destroy(): void {
+    this.controller.destroy();
+  }
+
+  /** @internal */
+  getCacheStats(): VectorPdfCacheStats {
+    return this.controller.getCacheStats();
   }
 
   private resolveImageTarget(target: string | HTMLImageElement): HTMLImageElement {

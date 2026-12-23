@@ -6,6 +6,7 @@ import { BulkRenderer } from './render/bulk-renderer';
 import { FontLoader } from './fonts/font-loader';
 import { collectTemplateFonts } from './fonts/template-fonts';
 import { cleanFontFamily } from './fonts/font-loader';
+import { VectorPdfCacheContext, type VectorPdfCacheStats } from './export/vector-cache';
 import { 
   BrowserSDKOptions, 
   BrowserSDKTemplateOptions,
@@ -70,7 +71,9 @@ export class BrowserSDK<Options extends BrowserSDKOptions | BrowserSDKTemplateOp
   private apiClient?: ApiClient;
   private templateCache: TemplateCache;
   private fontLoader: FontLoader;
+  private vectorCache: VectorPdfCacheContext;
   private directTemplate?: SdkRenderResponse;
+  private destroyed = false;
 
   constructor(options: Options) {
     if (options && 'templateData' in options) {
@@ -89,9 +92,13 @@ export class BrowserSDK<Options extends BrowserSDKOptions | BrowserSDKTemplateOp
     
     this.templateCache = new TemplateCache();
     this.fontLoader = new FontLoader();
+    this.vectorCache = new VectorPdfCacheContext();
   }
 
   private async fetchTemplateData(templateId?: string) {
+    if (this.destroyed) {
+      throw new Error('BrowserSDK has been destroyed.');
+    }
     if (this.directTemplate) {
       return this.directTemplate;
     }
@@ -130,7 +137,7 @@ export class BrowserSDK<Options extends BrowserSDKOptions | BrowserSDKTemplateOp
     await scanAndLoadTemplateFonts(template, this.fontLoader, response.fontManifest);
     
     const engine = new RenderEngine();
-    return engine.renderSingle(template, options as RenderOptions, response.fontManifest);
+    return engine.renderSingle(template, options as RenderOptions, response.fontManifest, this.vectorCache);
   }
 
   async renderBulk(options: BrowserModeInput<Options, BulkRenderOptions>): Promise<BulkRenderResult> {
@@ -140,7 +147,7 @@ export class BrowserSDK<Options extends BrowserSDKOptions | BrowserSDKTemplateOp
     await scanAndLoadTemplateFonts(template, this.fontLoader, response.fontManifest);
 
     const renderer = new BulkRenderer();
-    return renderer.renderBulk(template, options as BulkRenderOptions, response.fontManifest);
+    return renderer.renderBulk(template, options as BulkRenderOptions, response.fontManifest, this.vectorCache);
   }
 
   async preview(options: BrowserModeInput<Options, PreviewOptions>): Promise<HTMLCanvasElement> {
@@ -153,9 +160,17 @@ export class BrowserSDK<Options extends BrowserSDKOptions | BrowserSDKTemplateOp
     return engine.renderPreview(template, options as PreviewOptions);
   }
 
+  /** @internal */
+  getCacheStats(): VectorPdfCacheStats {
+    return this.vectorCache.getStats();
+  }
+
   destroy(): void {
+    this.destroyed = true;
     this.templateCache.clear();
     this.fontLoader.clearCache();
+    this.vectorCache.clear();
     this.directTemplate = undefined;
+    this.apiClient = undefined;
   }
 }
